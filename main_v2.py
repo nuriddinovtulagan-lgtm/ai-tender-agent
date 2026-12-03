@@ -84,7 +84,8 @@ from trans_ocean.telegram import Telegram
 from trans_ocean.doc_intake import (HELP as INTAKE_HELP, DocIntake, file_text as intake_file_text, is_tz,
                                    message_file)
 from trans_ocean.tender_check import TenderChecker
-from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderStart,
+from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderControl,
+                                      TenderStart,
                                       buttons_for_lot as tender_buttons_for_lot,
                                       parse_callback as parse_tender_callback, parse_lot_ref)
 
@@ -1243,7 +1244,12 @@ async def process_follow_up_reminders(client: httpx.AsyncClient) -> Dict[str, An
             key = f"deadline:{tender['stable_key']}:{tender['deadline'].date().isoformat()}:{days_left}"
             if key in registry:
                 continue
-            if await send_plain_telegram(client, deadline_alert_text(tender, days_left),
+            alert = deadline_alert_text(tender, days_left)
+            if normalize_text(tender.get("status")) in ("", "новый", "новая", "new"):
+                mentions = await asyncio.to_thread(new_lot_mentions)
+                if mentions:
+                    alert += "\n\n⚠️ Решение ещё не принято!\n" + mentions
+            if await send_plain_telegram(client, alert,
                                          lot_id=tender.get("url") or tender.get("lot_id")):
                 await asyncio.to_thread(
                     save_reminder_registry_entry_sync,
@@ -1868,6 +1874,9 @@ async def send_telegram(client: httpx.AsyncClient, item: Dict[str, Any]) -> bool
         f"Приоритет: {priority(score)}\n\n"
         f"🔗 {esc(item.get('url'))}"
     )
+    mentions = await asyncio.to_thread(new_lot_mentions)
+    if mentions:
+        text += "\n\n" + mentions
 
     payload: Dict[str, Any] = {
         "chat_id": CHAT_ID,
@@ -2322,6 +2331,10 @@ async def scheduler_loop() -> None:
                 dispatcher_task = asyncio.create_task(dispatcher.tick())
                 _background_tasks.add(dispatcher_task)
                 dispatcher_task.add_done_callback(_background_tasks.discard)
+            if TENDER_START_ENABLED and coordinator.telegram.configured:
+                control_task = asyncio.create_task(tender_control.tick())
+                _background_tasks.add(control_task)
+                control_task.add_done_callback(_background_tasks.discard)
             if DOC_INTAKE_ENABLED and coordinator.telegram.configured:
                 doc_task = asyncio.create_task(doc_intake.tick())
                 _background_tasks.add(doc_task)
@@ -2414,6 +2427,38 @@ doc_intake = DocIntake(open_base, coordinator.telegram, docs_chat_id=DOCS_CHAT_I
 tender_checker = TenderChecker(doc_intake)
 doc_intake.tender_checker = tender_checker
 tender_start = TenderStart(doc_intake)
+
+
+def pending_decisions_sync() -> List[Dict[str, Any]]:
+    """Lots in "Тендеры" nobody has decided on yet (status empty or "Новый"), deadline ahead."""
+    out = []
+    now = now_local()
+    for t in load_active_tenders_sync():
+        status = normalize_text(t.get("status"))
+        if status not in ("", "новый", "новая", "new"):
+            continue
+        lot_id = parse_lot_ref(str(t.get("url") or "")) or parse_lot_ref(str(t.get("lot_id") or ""))
+        if not lot_id or t["deadline"] < now:
+            continue
+        out.append(dict(t, lot_id=lot_id))
+    return out
+
+
+tender_control = TenderControl(
+    doc_intake, coordinator.telegram, tender_chat=CHAT_ID, team_chat=DOCS_CHAT_ID or str(MANAGEMENT_CHAT_ID),
+    pending_loader=pending_decisions_sync, registry_load=load_reminder_registry_sync,
+    registry_save=save_reminder_registry_entry_sync,
+    decision_hours=tuple(int(h) for h in re.findall(r"\d+", os.getenv("DECISION_REMINDER_HOURS", "9,14"))) or (9, 14))
+
+
+def new_lot_mentions() -> str:
+    if not TENDER_START_ENABLED:
+        return ""
+    try:
+        return tender_control.new_lot_line()
+    except Exception:
+        logger.exception("Mentions for a new lot failed")
+        return ""
 lawyer = LawyerAgent(open_base, lambda base: document_agent._tender_tables(base))
 marketing = MarketingAgent(open_base, coordinator.telegram,
                            registry_load=load_reminder_registry_sync,
@@ -3139,6 +3184,18 @@ async def handle_tender_callback(callback: Dict[str, Any]) -> Dict[str, Any]:
         return {"handled": False, "error": str(exc)}
 
 
+@app.get("/tender_control/status")
+async def tender_control_status() -> Dict[str, Any]:
+    return {"enabled": TENDER_START_ENABLED, "last": tender_control.last_result}
+
+
+@app.post("/tender_control/run")
+async def tender_control_run(x_admin_token: Optional[str] = Header(None),
+                             token: Optional[str] = Query(None)) -> Dict[str, Any]:
+    require_admin(x_admin_token or token)
+    return await tender_control.tick(force=True)
+
+
 @app.get("/documents/status")
 async def documents_status() -> Dict[str, Any]:
     return {"enabled": DOC_INTAKE_ENABLED, "docs_chat_configured": bool(DOCS_CHAT_ID),
@@ -3181,6 +3238,15 @@ async def telegram_webhook(request: Request,
             f"Название: {html.escape(str(chat.get('title') or chat.get('first_name') or ''))}",
             chat_id=str(chat.get("id", "")))
         return {"handled": True, "command": "chatid"}
+    if TENDER_START_ENABLED and re.match(r"/kontrol(@\w+)?\b", text.lower()):
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        if chat_id not in _tender_chats():
+            return {"handled": False, "reason": "wrong_chat"}
+        result = await tender_control.tick(force=True)
+        if not result.get("pending") and not result.get("soon") and not result.get("late"):
+            await coordinator.telegram.send("✅ Всё под контролем: решений не ждём, просроченных задач нет.",
+                                            chat_id=chat_id)
+        return {"handled": True, "command": "kontrol"}
     if TENDER_START_ENABLED and re.match(r"/(uchastvuem|neuchastvuem|участвуем)(@\w+)?\b", text.lower()):
         chat_id = str((message.get("chat") or {}).get("id", ""))
         if chat_id not in _tender_chats():

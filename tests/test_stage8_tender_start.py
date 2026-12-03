@@ -54,3 +54,39 @@ def test_start_creates_tasks_once_and_done_closes():
     for _, _, tid in started["tasks"][1:]:
         task, still = starter.done(tid, "x")
     assert "заявка готова к подаче" in TenderStart.done_text(task, still, "x")
+
+
+def test_control_alerts_once():
+    from trans_ocean.tender_start import task_alerts
+    tasks = [
+        {"ID": "T1", "Задача": "Лот 1: Рассчитать цену", "Срок": "2026-12-03 22:00", "Статус": "Новая",
+         "Ответственный": "Бухгалтер"},
+        {"ID": "T2", "Задача": "Лот 1: Подобрать машины", "Срок": "2026-12-03 10:00", "Статус": "Новая",
+         "Ответственный": "Диспетчер"},
+        {"ID": "T3", "Задача": "Лот 1: Утвердить", "Срок": "2026-12-03 10:00", "Статус": "Готово"},
+        {"ID": "T4", "Задача": "Другая задача", "Срок": "2026-12-03 10:00", "Статус": "Новая"},
+        {"ID": "T5", "Задача": "Лот 1: Подать", "Срок": "2026-12-05 10:00", "Статус": "Новая"},
+    ]
+    soon, late, keys = task_alerts(tasks, set(), NOW)
+    assert [t["ID"] for t in soon] == ["T1"] and [t["ID"] for t in late] == ["T2"]
+    soon, late, _ = task_alerts(tasks, set(keys), NOW)
+    assert not soon and not late                                      # not repeated the same day
+
+
+def test_control_texts_mention_people():
+    from trans_ocean.tender_start import TenderControl
+    base, intake, _, _ = make()
+    rows = base.records("Сотрудники")
+    for r in rows:
+        tg = {"Владелец": "@ocean_lotgistics", "Бухгалтер": "@Iness_Shin", "Сотрудник по документам": "@sev7371"}
+        if r["Роль"] in tg:
+            base.update_fields("Сотрудники", int(r["_row"]), {"Telegram": tg[r["Роль"]]})
+    control = TenderControl(intake, None, "-1", "-2", lambda: [], lambda: {}, lambda *a: None)
+    assert "@ocean_lotgistics" in control.new_lot_line() and "@sev7371" in control.new_lot_line()
+    lots = [{"lot_id": "527521", "title": "Юк ташиш хизмати", "amount": "180000000", "currency": "UZS",
+             "deadline": NOW + timedelta(days=3)}]
+    text, buttons = control.decision_text(lots, NOW)
+    assert "Ждут решения: 1" in text and buttons[0][0]["callback_data"] == "t:go:527521"
+    late = [{"ID": "T2", "Задача": "Лот 1: Рассчитать цену", "Срок": "2026-12-03 10:00", "Ответственный": "Бухгалтер"}]
+    text = control.tasks_text([], late, NOW)
+    assert "Просрочено" in text and "@Iness_Shin" in text and "@ocean_lotgistics" in text
