@@ -51,6 +51,24 @@ SCHEMA: Dict[str, List[str]] = {
     "Документы": [
         "Документ", "Тип", "Номер", "Дата выдачи", "Действует до",
         "Ссылка на файл", "Ответственный", "Заметки",
+        # V45: documents sent by employees to the Telegram group (doc_intake.py).
+        "ID", "Статус проверки", "Ошибки", "Прислал", "Получено", "Файл TG", "Сообщение TG",
+    ],
+    # V45: fleet and drivers, filled by the bot from documents sent to the group.
+    "Машины": [
+        "Госномер", "Марка / модель", "Тип машины", "Грузоподъёмность (т)", "Принадлежность",
+        "Владелец / партнёр", "GPS", "Техпаспорт", "Техосмотр до", "ОСГО до", "Обновлено", "Заметки",
+    ],
+    "Водители": [
+        "ФИО", "Телефон", "Категории", "Права до", "Медсправка до", "Машина", "Права (файл)",
+        "Обновлено", "Заметки",
+    ],
+    # V45: who is who — reminders mention the @username of the responsible employee.
+    "Сотрудники": ["Роль", "Имя", "Telegram", "Отвечает за", "Заметки"],
+    # V45: requirements of a tender's technical specification checked against the base.
+    "Проверки тендеров": [
+        "ID", "Дата", "Тендер", "Требование", "Код", "Статус", "Что сделать", "Ответственный",
+        "Задача", "Проверено",
     ],
     "Задачи": [
         "ID", "Создано", "Задача", "Агент", "Ответственный", "Срок",
@@ -172,6 +190,11 @@ class Base:
             if not any(str(v).strip() for v in first):
                 ws.update("A1", [headers])
                 report[name] = "добавлены заголовки"
+            elif (current := [str(v).strip() for v in first if str(v).strip()]) and \
+                    len(current) < len(headers) and current == headers[:len(current)]:
+                # Columns were added to SCHEMA at the end: extend the header, data stays in place.
+                ws.update("A1", [headers])
+                report[name] = f"добавлены колонки: {', '.join(headers[len(current):])}"
             elif [str(v).strip() for v in first[:len(headers)]] != headers:
                 report[name] = "заголовки отличаются, не трогали"
             else:

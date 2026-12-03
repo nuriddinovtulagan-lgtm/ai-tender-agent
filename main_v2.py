@@ -81,6 +81,8 @@ from trans_ocean.marketing import DEFAULT_FEEDS, MarketingAgent
 from trans_ocean.dispatcher import (HELP as DISPATCHER_HELP, DispatcherAgent, NeedPassword,
                                     Settings as DispatcherSettings, TelethonReader)
 from trans_ocean.telegram import Telegram
+from trans_ocean.doc_intake import HELP as INTAKE_HELP, DocIntake, file_text as intake_file_text, message_file
+from trans_ocean.tender_check import TenderChecker
 
 try:
     import gspread
@@ -90,7 +92,7 @@ except Exception:
     Credentials = None
 
 
-VERSION = "cargo_v44_2_icppa_off"
+VERSION = "cargo_v45_doc_intake"
 APP_NAME = "AI Tender Agent Cargo V42"
 TZ = timezone(timedelta(hours=5))
 
@@ -228,6 +230,10 @@ MARKETING_FEEDS = [u.strip() for u in os.getenv("MARKETING_FEEDS", "").split(","
 
 # V43 (stage 6): Dispatcher + Price agent. Reads freight groups with a separate Telegram account; posts nothing there.
 DISPATCHER_ENABLED = os.getenv("DISPATCHER_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+# V45: documents group — employees send documents, the Document specialist files and checks them.
+DOCS_CHAT_ID = os.getenv("DOCS_CHAT_ID", "").strip()
+DOC_INTAKE_ENABLED = os.getenv("DOC_INTAKE_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+DOC_REMINDER_HOUR = int(os.getenv("DOC_REMINDER_HOUR", "10"))
 TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION = os.getenv("TG_SESSION", "").strip()
@@ -2278,6 +2284,10 @@ async def scheduler_loop() -> None:
                 dispatcher_task = asyncio.create_task(dispatcher.tick())
                 _background_tasks.add(dispatcher_task)
                 dispatcher_task.add_done_callback(_background_tasks.discard)
+            if DOC_INTAKE_ENABLED and coordinator.telegram.configured:
+                doc_task = asyncio.create_task(doc_intake.tick())
+                _background_tasks.add(doc_task)
+                doc_task.add_done_callback(_background_tasks.discard)
             if SALES_ENABLED:
                 sales_task = asyncio.create_task(sales.tick())
                 _background_tasks.add(sales_task)
@@ -2359,6 +2369,12 @@ sales = SalesAgent(
 
 economist = Economist(open_base)
 document_agent = DocumentAgent(open_base)
+doc_intake = DocIntake(open_base, coordinator.telegram, docs_chat_id=DOCS_CHAT_ID,
+                       registry_load=load_reminder_registry_sync,
+                       registry_save=save_reminder_registry_entry_sync,
+                       reminder_hour=DOC_REMINDER_HOUR)
+tender_checker = TenderChecker(doc_intake)
+doc_intake.tender_checker = tender_checker
 lawyer = LawyerAgent(open_base, lambda base: document_agent._tender_tables(base))
 marketing = MarketingAgent(open_base, coordinator.telegram,
                            registry_load=load_reminder_registry_sync,
@@ -2391,7 +2407,8 @@ async def root() -> Dict[str, Any]:
             "/admin/setup_base", "/coordinator/status", "/coordinator/digest", "/coordinator/tick",
             "/tasks", "/telegram/webhook", "/admin/set_webhook",
             "/sales/status", "/sales/prepare", "/sales/followups", "/sales/send", "/sales/test_email",
-            "/economist/calc", "/marketing/status", "/dispatcher/status", "/docs",
+            "/economist/calc", "/marketing/status", "/dispatcher/status", "/documents/status",
+            "/documents/reminder", "/docs",
         ],
     }
 
@@ -2727,6 +2744,7 @@ async def setup_base(x_admin_token: Optional[str] = Header(None),
     companies = await asyncio.to_thread(base.migrate_start_companies)
     economist_rows = await asyncio.to_thread(economist.setup, base)
     document_rows = await asyncio.to_thread(document_agent.setup, base)
+    document_rows.update(await asyncio.to_thread(doc_intake.setup, base))
     await asyncio.to_thread(base.log, "Координатор", "Настройка общей базы",
                             json.dumps(sheets, ensure_ascii=False))
     return {"status": "ok", "sheets": sheets, "companies_added": companies,
@@ -2794,6 +2812,130 @@ async def create_task_endpoint(payload: Dict[str, Any],
     return {"status": "ok", "task_id": task_id}
 
 
+async def _intake_reply(chat_id: str, text: str, reply_to: Any = None) -> Dict[str, Any]:
+    try:
+        return await coordinator.telegram.send(text, chat_id=chat_id, reply_to=reply_to)
+    except Exception:
+        logger.exception("Document intake reply failed")
+        return {}
+
+
+async def _message_text(message: Dict[str, Any]) -> Tuple[Optional[Dict[str, str]], str]:
+    """The file of a message (or of the message it replies to) and its text, for PDF and Word."""
+    f = message_file(message)
+    source = message
+    if f is None and message.get("reply_to_message"):
+        source = message["reply_to_message"]
+        f = message_file(source)
+    if f is None:
+        return None, ""
+    name = f.get("name", "").lower()
+    if not (name.endswith((".pdf", ".docx")) or f.get("mime") == "application/pdf"):
+        return f, ""
+    content = await coordinator.telegram.download(f["file_id"])
+    return f, await asyncio.to_thread(intake_file_text, content, f.get("name", ""), f.get("mime", ""))
+
+
+async def handle_doc_intake(message: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
+    """V45: documents group. Returns None when the message is not for the Document specialist."""
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    in_docs = bool(DOCS_CHAT_ID) and chat_id == DOCS_CHAT_ID
+    in_mgmt = chat_id == str(MANAGEMENT_CHAT_ID)
+    if not (in_docs or in_mgmt):
+        return None
+    low = text.lower()
+    msg_id = message.get("message_id")
+    try:
+        if low.startswith(("/pomosh", "/help", "/start")) and in_docs:
+            await _intake_reply(chat_id, INTAKE_HELP)
+            return {"handled": True, "command": "intake_help"}
+        if low.startswith("/mashiny"):
+            await _intake_reply(chat_id, await asyncio.to_thread(doc_intake.fleet_text))
+            return {"handled": True, "command": "mashiny"}
+        if low.startswith("/voditeli"):
+            await _intake_reply(chat_id, await asyncio.to_thread(doc_intake.drivers_text))
+            return {"handled": True, "command": "voditeli"}
+        if low.startswith("/tender"):
+            f, body = await _message_text(message)
+            if f is None:
+                await _intake_reply(chat_id, await asyncio.to_thread(tender_checker.status_text))
+                return {"handled": True, "command": "tender_status"}
+            arg = re.sub(r"^/tender(@\w+)?", "", text, flags=re.I).strip()
+            due_match = re.search(r"(?:до|срок)\s+(\d{1,2}\.\d{1,2}\.\d{4})", arg)
+            due = ""
+            if due_match:
+                d = datetime.strptime(due_match.group(1), "%d.%m.%Y")
+                due = d.strftime("%Y-%m-%d")
+                arg = arg.replace(due_match.group(0), "").strip()
+            name = arg or f.get("name", "Тендер").rsplit(".", 1)[0]
+            await _intake_reply(chat_id, "⏳ Читаю ТЗ и сверяю с базой…")
+            reply = await asyncio.to_thread(tender_checker.check, body, name, due)
+            await _intake_reply(chat_id, reply, msg_id)
+            return {"handled": True, "command": "tender"}
+        if low.startswith("/proverka"):
+            f, body = await _message_text(message)
+            if f is None:
+                await _intake_reply(chat_id, "📎 Пришлите бланк (Word или PDF) с подписью /proverka.")
+            else:
+                await _intake_reply(chat_id, await asyncio.to_thread(doc_intake.check_form_only, body), msg_id)
+            return {"handled": True, "command": "proverka"}
+        if low.startswith("/arhiv"):
+            await _intake_reply(chat_id, "⏳ Собираю архив документов…")
+            content, count, skipped = await doc_intake.build_archive()
+            if not count:
+                await _intake_reply(chat_id, "В базе пока нет документов, присланных через группу.")
+            else:
+                await coordinator.telegram.send_document(
+                    f"Trans_Ocean_dokumenty_{now_local().strftime('%Y%m%d')}.zip", content,
+                    caption=f"Документов: {count}", chat_id=chat_id, mime="application/zip")
+            if skipped:
+                await _intake_reply(chat_id, "Не вошли: " + html.escape("; ".join(skipped))[:1500])
+            return {"handled": True, "command": "arhiv", "files": count}
+        if low.startswith("/napomni") and (in_docs or in_mgmt):
+            result = await doc_intake.tick(force=True)
+            if not result.get("sent"):
+                await _intake_reply(chat_id, "✅ Сегодня напоминать не о чем.")
+            return {"handled": True, "command": "napomni"}
+        has_file = message_file(message) is not None
+        doc_cmd = bool(re.match(r"/doc(@\w+)?(\s|$)", low))
+        if has_file and in_docs and await asyncio.to_thread(doc_intake.album_page, message):
+            return {"handled": True, "command": "doc_album_page"}
+        if has_file and ((in_docs and not low.startswith("/")) or doc_cmd):
+            f, body = await _message_text(message)
+            reply, info = await asyncio.to_thread(doc_intake.file_document, message, body)
+            await asyncio.to_thread(doc_intake.album_document, message, info["id"])
+            sent = await _intake_reply(chat_id, reply, msg_id)
+            if sent.get("message_id"):
+                await asyncio.to_thread(doc_intake.register_reply, info["id"], sent["message_id"])
+            return {"handled": True, "command": "doc", "errors": len(info["errors"])}
+        reply_to = message.get("reply_to_message") or {}
+        if in_docs and reply_to and text and not low.startswith("/") and not has_file:
+            fixed = await asyncio.to_thread(doc_intake.correct, str(reply_to.get("message_id", "")), text,
+                                            str((message.get("from") or {}).get("first_name", "")))
+            if fixed is None:
+                return {"handled": False, "reason": "reply_not_to_document"}
+            await _intake_reply(chat_id, fixed, msg_id)
+            return {"handled": True, "command": "doc_fix"}
+    except Exception as exc:
+        logger.exception("Document intake failed")
+        await _intake_reply(chat_id, f"⚠️ Ошибка: {html.escape(str(exc))[:300]}")
+        return {"handled": False, "error": str(exc)}
+    return None
+
+
+@app.get("/documents/status")
+async def documents_status() -> Dict[str, Any]:
+    return {"enabled": DOC_INTAKE_ENABLED, "docs_chat_configured": bool(DOCS_CHAT_ID),
+            "reminder_hour": DOC_REMINDER_HOUR, "last_reminder": doc_intake.last_result}
+
+
+@app.post("/documents/reminder")
+async def documents_reminder(x_admin_token: Optional[str] = Header(None),
+                             token: Optional[str] = Query(None)) -> Dict[str, Any]:
+    require_admin(x_admin_token or token)
+    return await doc_intake.tick(force=True)
+
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request,
                            x_telegram_bot_api_secret_token: Optional[str] = Header(None)) -> Dict[str, Any]:
@@ -2821,6 +2963,10 @@ async def telegram_webhook(request: Request,
             f"Название: {html.escape(str(chat.get('title') or chat.get('first_name') or ''))}",
             chat_id=str(chat.get("id", "")))
         return {"handled": True, "command": "chatid"}
+    if DOC_INTAKE_ENABLED and message:
+        handled = await handle_doc_intake(message, text)
+        if handled is not None:
+            return handled
     if text.lower().startswith("/leads"):
         chat_id = str((message.get("chat") or {}).get("id", ""))
         if chat_id != str(MANAGEMENT_CHAT_ID):
@@ -2902,7 +3048,7 @@ async def telegram_webhook(request: Request,
         return {"handled": True, "command": "lawyer", "files": len(files)}
     if text.lower().startswith(("/documents", "/paket")):
         chat_id = str((message.get("chat") or {}).get("id", ""))
-        if chat_id != str(MANAGEMENT_CHAT_ID):
+        if chat_id not in {str(MANAGEMENT_CHAT_ID), DOCS_CHAT_ID}:
             return {"handled": False, "reason": "wrong_chat"}
         try:
             if text.lower().startswith("/documents"):

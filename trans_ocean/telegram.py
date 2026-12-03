@@ -28,19 +28,21 @@ class Telegram:
             return data.get("result") or {}
 
     async def send(self, text: str, buttons: Optional[List[List[Dict[str, str]]]] = None,
-                   chat_id: Optional[str] = None) -> Dict[str, Any]:
+                   chat_id: Optional[str] = None, reply_to: Optional[Any] = None) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id or self.chat_id,
             "text": text[:4096],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if reply_to:
+            payload["reply_parameters"] = {"message_id": int(reply_to), "allow_sending_without_reply": True}
         if buttons:
             payload["reply_markup"] = {"inline_keyboard": buttons}
         return await self.call("sendMessage", payload)
 
     async def send_document(self, filename: str, content: bytes, caption: str = "",
-                            chat_id: Optional[str] = None) -> Dict[str, Any]:
+                            chat_id: Optional[str] = None, mime: str = "") -> Dict[str, Any]:
         import httpx
 
         data = {"chat_id": str(chat_id or self.chat_id)}
@@ -49,7 +51,7 @@ class Telegram:
         async with httpx.AsyncClient(timeout=max(self.timeout, 60)) as client:
             response = await client.post(
                 API.format(token=self.token, method="sendDocument"), data=data,
-                files={"document": (filename, content,
+                files={"document": (filename, content, mime or
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document")})
             result = response.json()
             if not result.get("ok"):
