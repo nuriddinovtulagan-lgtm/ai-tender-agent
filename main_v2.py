@@ -85,6 +85,7 @@ from trans_ocean.doc_intake import (HELP as INTAKE_HELP, DocIntake, file_text as
                                    message_file)
 from trans_ocean.tender_check import TenderChecker
 from trans_ocean.price_analyst import PriceAnalyst
+from trans_ocean.market_analyst import MarketAnalyst
 from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderControl,
                                       TenderStart,
                                       buttons_for_lot as tender_buttons_for_lot,
@@ -247,6 +248,11 @@ DOC_INTAKE_ENABLED = os.getenv("DOC_INTAKE_ENABLED", "true").lower() in {"1", "t
 DOC_REMINDER_HOUR = int(os.getenv("DOC_REMINDER_HOUR", "10"))
 # V46: "Участвуем" button / command starts the preparation of an application.
 TENDER_START_ENABLED = os.getenv("TENDER_START_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+# V47: weekly market review (Monday 9:00): cargo volumes, truck shortage/surplus, rates, fuel, news.
+MARKET_ANALYST_ENABLED = os.getenv("MARKET_ANALYST_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+MARKET_FEEDS = [u.strip() for u in os.getenv("MARKET_FEEDS", "").split(",") if u.strip()]
+MARKET_WEEKDAY = int(os.getenv("MARKET_WEEKDAY", "0"))      # 0 = Monday
+MARKET_HOUR = int(os.getenv("MARKET_HOUR", "9"))
 TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION = os.getenv("TG_SESSION", "").strip()
@@ -2332,6 +2338,10 @@ async def scheduler_loop() -> None:
                 dispatcher_task = asyncio.create_task(dispatcher.tick())
                 _background_tasks.add(dispatcher_task)
                 dispatcher_task.add_done_callback(_background_tasks.discard)
+            if MARKET_ANALYST_ENABLED and coordinator.telegram.configured:
+                market_task = asyncio.create_task(market_analyst.tick())
+                _background_tasks.add(market_task)
+                market_task.add_done_callback(_background_tasks.discard)
             if TENDER_START_ENABLED and coordinator.telegram.configured:
                 control_task = asyncio.create_task(tender_control.tick())
                 _background_tasks.add(control_task)
@@ -2466,6 +2476,11 @@ marketing = MarketingAgent(open_base, coordinator.telegram,
                            registry_load=load_reminder_registry_sync,
                            registry_save=save_reminder_registry_entry_sync,
                            feeds=MARKETING_FEEDS, digest_hour=MARKETING_DIGEST_HOUR)
+market_analyst = MarketAnalyst(open_base, coordinator.telegram, fetch=marketing.fetch,
+                               feeds=MARKET_FEEDS or MARKETING_FEEDS,
+                               registry_load=load_reminder_registry_sync,
+                               registry_save=save_reminder_registry_entry_sync,
+                               weekday=MARKET_WEEKDAY, hour=MARKET_HOUR)
 dispatcher = DispatcherAgent(
     open_base, coordinator.telegram, TelethonReader(TG_API_ID, TG_API_HASH, TG_SESSION),
     registry_load=load_reminder_registry_sync, registry_save=save_reminder_registry_entry_sync,
@@ -3258,6 +3273,17 @@ async def telegram_webhook(request: Request,
             f"Название: {html.escape(str(chat.get('title') or chat.get('first_name') or ''))}",
             chat_id=str(chat.get("id", "")))
         return {"handled": True, "command": "chatid"}
+    if re.match(r"/analitika(@\w+)?\b", text.lower()):
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        if chat_id not in _tender_chats():
+            return {"handled": False, "reason": "wrong_chat"}
+        await coordinator.telegram.send("🌐 Собираю обзор рынка: группы перевозчиков и новости…", chat_id=chat_id)
+        try:
+            await market_analyst.post(chat_id=chat_id)
+        except Exception as exc:
+            logger.exception("/analitika failed")
+            await coordinator.telegram.send(f"⚠️ Ошибка: {html.escape(str(exc))[:300]}", chat_id=chat_id)
+        return {"handled": True, "command": "analitika"}
     if re.match(r"/cena(@\w+)?\b", text.lower()):
         chat_id = str((message.get("chat") or {}).get("id", ""))
         if chat_id not in _tender_chats():
