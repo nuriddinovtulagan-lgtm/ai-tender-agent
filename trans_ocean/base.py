@@ -153,17 +153,48 @@ def parse_date(value: Any) -> Optional[datetime]:
     return None
 
 
+def is_quota_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "429" in text or "Quota exceeded" in text or "RATE_LIMIT" in text.upper()
+
+
+def with_retry(fn, *args, **kwargs):
+    """Google allows ~60 reads and ~60 writes a minute. On a quota error wait and try again
+    (the minute window passes) instead of failing the agent's work."""
+    import time
+    delays = [5, 15, 40]
+    for attempt in range(len(delays) + 1):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            if not is_quota_error(exc) or attempt == len(delays):
+                raise
+            logger.warning("Google Sheets quota, retry in %ss: %s", delays[attempt], str(exc)[:120])
+            time.sleep(delays[attempt])
+
+
 class Base:
     """Thin wrapper over a gspread Spreadsheet (or a test double with the same methods)."""
+
+    # Rows read less than this many seconds ago are served from memory: several agents read the
+    # same sheets within a minute. Any write through Base drops the sheet from memory.
+    RECORDS_TTL = 20.0
 
     def __init__(self, spreadsheet: Any):
         self.spreadsheet = spreadsheet
         self._ws_cache: Dict[str, Any] = {}
+        self._rec_cache: Dict[str, Any] = {}
+
+    def invalidate(self, name: Optional[str] = None) -> None:
+        if name is None:
+            self._rec_cache.clear()
+        else:
+            self._rec_cache.pop(name, None)
 
     # ---------- sheets ----------
     def worksheet(self, name: str) -> Any:
         if name not in self._ws_cache:
-            self._ws_cache[name] = self.spreadsheet.worksheet(name)
+            self._ws_cache[name] = with_retry(self.spreadsheet.worksheet, name)
         return self._ws_cache[name]
 
     def existing_titles(self) -> List[str]:
@@ -173,6 +204,7 @@ class Base:
         """Create missing sheets with headers. Existing sheets keep their data;
         an empty header row is filled, a different one is left alone and reported."""
         report: Dict[str, str] = {}
+        self.invalidate()
         titles = set(self.existing_titles())
         for name, headers in SCHEMA.items():
             if name not in titles:
@@ -204,8 +236,13 @@ class Base:
     # ---------- rows ----------
     def records(self, name: str) -> List[Dict[str, str]]:
         """All rows as dicts keyed by header name, with the sheet row number in '_row'."""
-        values = self.worksheet(name).get_all_values()
+        import time
+        cached = self._rec_cache.get(name)
+        if cached is not None and time.monotonic() - cached[0] < self.RECORDS_TTL:
+            return [dict(r) for r in cached[1]]
+        values = with_retry(self.worksheet(name).get_all_values)
         if not values:
+            self._rec_cache[name] = (time.monotonic(), [])
             return []
         headers = [str(h).strip() for h in values[0]]
         out = []
@@ -215,18 +252,21 @@ class Base:
             record = {h: (row[i].strip() if i < len(row) else "") for i, h in enumerate(headers) if h}
             record["_row"] = str(index)
             out.append(record)
-        return out
+        self._rec_cache[name] = (time.monotonic(), out)
+        return [dict(r) for r in out]
 
     def append(self, name: str, data: Dict[str, Any]) -> None:
         headers = SCHEMA[name]
         row = ["" if data.get(h) is None else data.get(h) for h in headers]
-        self.worksheet(name).append_row(row, value_input_option="USER_ENTERED")
+        self.invalidate(name)
+        with_retry(self.worksheet(name).append_row, row, value_input_option="USER_ENTERED")
 
     def append_many(self, name: str, rows: Iterable[Dict[str, Any]]) -> int:
         headers = SCHEMA[name]
         values = [["" if r.get(h) is None else r.get(h) for h in headers] for r in rows]
         if values:
-            self.worksheet(name).append_rows(values, value_input_option="USER_ENTERED")
+            self.invalidate(name)
+            with_retry(self.worksheet(name).append_rows, values, value_input_option="USER_ENTERED")
         return len(values)
 
     def replace_rows(self, name: str, rows: List[Dict[str, Any]]) -> int:
@@ -239,15 +279,17 @@ class Base:
             ws.resize(rows=max(len(values) + 50, 100), cols=max(len(headers), 10))
         except Exception:
             logger.warning("Resize of %s failed", name)
-        ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
+        self.invalidate(name)
+        with_retry(ws.update, values=values, range_name="A1", value_input_option="USER_ENTERED")
         return len(rows)
 
     def update_fields(self, name: str, row_number: int, data: Dict[str, Any]) -> None:
         headers = SCHEMA[name]
         ws = self.worksheet(name)
+        self.invalidate(name)
         for key, value in data.items():
             if key in headers:
-                ws.update_cell(row_number, headers.index(key) + 1, value)
+                with_retry(ws.update_cell, row_number, headers.index(key) + 1, value)
 
     def find(self, name: str, column: str, value: str) -> Optional[Dict[str, str]]:
         for record in self.records(name):

@@ -93,6 +93,27 @@ def buttons_for_lot(lot_id: str) -> List[List[Dict[str, str]]]:
              {"text": "❌ Не участвуем", "callback_data": f"t:no:{lot_id}"}]]
 
 
+def remove_lot_buttons(keyboard: List[List[Dict[str, str]]], lot_id: str) -> List[List[Dict[str, str]]]:
+    """The keyboard without the "Участвуем / Не участвуем" buttons of one lot."""
+    marks = {f"t:go:{lot_id}", f"t:no:{lot_id}"}
+    out = []
+    for row in keyboard or []:
+        row = [b for b in row if b.get("callback_data") not in marks]
+        if row:
+            out.append(row)
+    return out
+
+
+def fmt_amount(value: Any) -> str:
+    text = str(value or "").strip()
+    digits = re.sub(r"[^\d.]", "", text.replace(",", "."))
+    try:
+        number = float(digits)
+    except ValueError:
+        return text
+    return f"{number:,.0f}".replace(",", " ") if number >= 1000 else text
+
+
 def parse_callback(data: str) -> Optional[Tuple[str, str]]:
     m = re.fullmatch(r"t:(go|no|done):([\w\-]{1,40})", data or "")
     return (m.group(1), m.group(2)) if m else None
@@ -142,7 +163,7 @@ class TenderStart:
             "",
             f"<b>{e(str(lot.get('title') or ''))}</b>",
             f"🏢 {e(str(lot.get('customer') or 'заказчик не указан'))}",
-            f"💰 {e(str(lot.get('amount') or ''))} {e(str(lot.get('currency') or ''))}".rstrip(),
+            f"💰 {e(fmt_amount(lot.get('amount')))} {e(str(lot.get('currency') or ''))}".rstrip(),
         ]
         if deadline:
             left = deadline - now_local()
@@ -258,17 +279,17 @@ class TenderControl:
         staff = self.staff(now)
         lines = [f"⏳ <b>Ждут решения: {len(lots)}</b> · {DocIntake.mention(staff, ROLE_OWNER)}", ""]
         buttons: List[List[Dict[str, str]]] = []
-        for n, lot in enumerate(lots[:8], start=1):
+        for n, lot in enumerate(lots[:15], start=1):
             dl = lot.get("deadline")
             left = f" · осталось {(dl.date() - now.date()).days} дн." if dl else ""
             lines.append(f"{n}. <b>{e(str(lot.get('title') or ''))[:110]}</b>")
-            lines.append(f"    💰 {e(str(lot.get('amount') or ''))} {e(str(lot.get('currency') or ''))}"
+            lines.append(f"    💰 {e(fmt_amount(lot.get('amount')))} {e(str(lot.get('currency') or ''))}"
                          f"{(' · до ' + dl.strftime('%d.%m %H:%M')) if dl else ''}{left}")
             if lot.get("lot_id"):
                 buttons.append([{"text": f"✅ {n}. Участвуем", "callback_data": f"t:go:{lot['lot_id']}"},
                                 {"text": f"❌ {n}. Нет", "callback_data": f"t:no:{lot['lot_id']}"}])
-        if len(lots) > 8:
-            lines.append(f"… и ещё {len(lots) - 8}")
+        if len(lots) > 15:
+            lines.append(f"… и ещё {len(lots) - 15} — покажу в следующем списке или: /uchastvuem № лота")
         lines += ["", "Без решения сотрудники не начинают подготовку."]
         return "\n".join(lines), buttons
 

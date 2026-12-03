@@ -71,7 +71,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from trans_ocean.base import Base, stamp
+from trans_ocean.base import Base, stamp, with_retry as sheets_retry
 from trans_ocean.coordinator import Coordinator, Settings as CoordinatorSettings
 from trans_ocean.sales import Mailer, SalesAgent, SalesSettings
 from trans_ocean.economist import Economist
@@ -87,7 +87,7 @@ from trans_ocean.tender_check import TenderChecker
 from trans_ocean.price_analyst import PriceAnalyst
 from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderControl,
                                       TenderStart,
-                                      buttons_for_lot as tender_buttons_for_lot,
+                                      buttons_for_lot as tender_buttons_for_lot, remove_lot_buttons,
                                       parse_callback as parse_tender_callback, parse_lot_ref)
 
 try:
@@ -1034,7 +1034,7 @@ def load_reminder_registry_sync() -> Dict[str, str]:
     worksheet = get_or_create_reminder_worksheet()
     if worksheet is None:
         return {}
-    values = worksheet.get_all_values()
+    values = sheets_retry(worksheet.get_all_values)
     registry: Dict[str, str] = {}
     for row in values[1:]:
         key = row[0].strip() if len(row) > 0 else ""
@@ -1048,7 +1048,7 @@ def save_reminder_registry_entry_sync(key: str, value: str, description: str) ->
     worksheet = get_or_create_reminder_worksheet()
     if worksheet is None:
         return
-    values = worksheet.get_all_values()
+    values = sheets_retry(worksheet.get_all_values)
     for row_number, row in enumerate(values[1:], start=2):
         if row and row[0].strip() == key:
             worksheet.update(
@@ -1066,7 +1066,7 @@ def load_active_tenders_sync() -> List[Dict[str, Any]]:
     worksheet = open_worksheet()
     if worksheet is None:
         return []
-    values = worksheet.get_all_values()
+    values = sheets_retry(worksheet.get_all_values)
     if not values:
         return []
 
@@ -1618,20 +1618,55 @@ def get_gspread_client():
     return gspread.authorize(credentials)
 
 
-def open_base() -> Optional[Base]:
-    """V36: the shared base (same spreadsheet as the tender sheet)."""
+_SHEETS_CACHE: Dict[str, Any] = {}
+_SHEETS_CACHE_SECONDS = 1800
+
+
+def _cached_spreadsheet():
+    """V46.4: one Google connection for 30 minutes. Opening the spreadsheet and finding a sheet
+    cost API reads each time; every agent did it on every call, which ran into the quota
+    of 60 reads a minute (error 429)."""
+    now_mono = time.monotonic()
+    entry = _SHEETS_CACHE.get("spreadsheet")
+    if entry and now_mono - entry[0] < _SHEETS_CACHE_SECONDS:
+        return entry[1]
     client = get_gspread_client()
     if client is None:
         return None
-    return Base(client.open_by_key(GOOGLE_SHEET_ID))
+    from trans_ocean.base import with_retry
+    spreadsheet = with_retry(client.open_by_key, GOOGLE_SHEET_ID)
+    _SHEETS_CACHE["spreadsheet"] = (now_mono, spreadsheet)
+    _SHEETS_CACHE.pop("base", None)
+    return spreadsheet
+
+
+def open_base() -> Optional[Base]:
+    """V36: the shared base (same spreadsheet as the tender sheet). V46.4: shared and cached."""
+    spreadsheet = _cached_spreadsheet()
+    if spreadsheet is None:
+        return None
+    entry = _SHEETS_CACHE.get("base")
+    if entry and entry[1].spreadsheet is spreadsheet:
+        return entry[1]
+    base = Base(spreadsheet)
+    _SHEETS_CACHE["base"] = (time.monotonic(), base)
+    return base
 
 
 def open_worksheet():
-    client = get_gspread_client()
-    if client is None:
-        return None
+    entry = _SHEETS_CACHE.get("tender_ws")
+    if entry and time.monotonic() - entry[0] < _SHEETS_CACHE_SECONDS:
+        return entry[1]
+    worksheet = _open_worksheet()
+    if worksheet is not None:
+        _SHEETS_CACHE["tender_ws"] = (time.monotonic(), worksheet)
+    return worksheet
 
-    spreadsheet = client.open_by_key(GOOGLE_SHEET_ID)
+
+def _open_worksheet():
+    spreadsheet = _cached_spreadsheet()
+    if spreadsheet is None:
+        return None
     try:
         worksheet = spreadsheet.worksheet(SHEET_WORKSHEET_NAME)
     except Exception as exc:
@@ -1709,7 +1744,7 @@ def load_permanent_seen_keys_sync() -> Set[str]:
     worksheet = open_worksheet()
     if worksheet is None:
         raise RuntimeError("Google Sheets unavailable: dedup cannot be verified")
-    values = worksheet.get_all_values()
+    values = sheets_retry(worksheet.get_all_values)
     if not values:
         raise RuntimeError("Google Sheets empty: dedup cannot be verified")
     candidates = ("Stable Key", "ID", "Номер лота", "Ссылка", "Хеш")
@@ -3042,7 +3077,7 @@ def tender_row_sync(lot_id: str) -> Tuple[Any, int, Dict[str, str]]:
     worksheet = open_worksheet()
     if worksheet is None:
         return None, 0, {}
-    values = worksheet.get_all_values()
+    values = sheets_retry(worksheet.get_all_values)
     if not values:
         return worksheet, 0, {}
     header = [str(h).strip() for h in values[0]]
@@ -3138,7 +3173,21 @@ async def tender_background(lot: Dict[str, Any], chat_id: str) -> None:
         await coordinator.telegram.send(f"💹 Анализ цены не получился: {html.escape(str(exc))[:200]}", chat_id=chat_id)
 
 
+_lots_starting: Set[str] = set()
+
+
 async def tender_go(lot_id: str, who: str, from_chat: str) -> Dict[str, Any]:
+    # A double tap must not start the same lot twice.
+    if lot_id in _lots_starting:
+        return {"handled": True, "command": "tender_go", "lot": lot_id, "skipped": "already_starting"}
+    _lots_starting.add(lot_id)
+    try:
+        return await _tender_go(lot_id, who, from_chat)
+    finally:
+        _lots_starting.discard(lot_id)
+
+
+async def _tender_go(lot_id: str, who: str, from_chat: str) -> Dict[str, Any]:
     lot = await tender_lot_info(lot_id)
     in_sheet = await asyncio.to_thread(set_tender_status_sync, lot_id, TENDER_STATUS_GO, who)
     started = await asyncio.to_thread(tender_start.start, lot, who)
@@ -3192,9 +3241,13 @@ async def handle_tender_callback(callback: Dict[str, Any]) -> Dict[str, Any]:
                                             reply_to=message.get("message_id"))
             return {"handled": True, "command": "task_done", "task": ref}
         await coordinator.telegram.answer_callback(callback["id"], "Принято")
-        await coordinator.telegram.call("editMessageReplyMarkup", {
-            "chat_id": message["chat"]["id"], "message_id": message["message_id"],
-            "reply_markup": {"inline_keyboard": []}})
+        # Only this lot's buttons go away; the other lots of a list keep theirs.
+        keyboard = ((message.get("reply_markup") or {}).get("inline_keyboard") or [])
+        kept = remove_lot_buttons(keyboard, ref)
+        if kept != keyboard:
+            await coordinator.telegram.call("editMessageReplyMarkup", {
+                "chat_id": message["chat"]["id"], "message_id": message["message_id"],
+                "reply_markup": {"inline_keyboard": kept}})
         if action == "no":
             return await tender_decline(ref, who, chat_id)
         return await tender_go(ref, who, chat_id)
