@@ -87,7 +87,7 @@ from trans_ocean.tender_check import TenderChecker
 from trans_ocean.price_analyst import PriceAnalyst
 from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderControl,
                                       TenderStart,
-                                      buttons_for_lot as tender_buttons_for_lot,
+                                      buttons_for_lot as tender_buttons_for_lot, remove_lot_buttons,
                                       parse_callback as parse_tender_callback, parse_lot_ref)
 
 try:
@@ -3138,7 +3138,21 @@ async def tender_background(lot: Dict[str, Any], chat_id: str) -> None:
         await coordinator.telegram.send(f"💹 Анализ цены не получился: {html.escape(str(exc))[:200]}", chat_id=chat_id)
 
 
+_lots_starting: Set[str] = set()
+
+
 async def tender_go(lot_id: str, who: str, from_chat: str) -> Dict[str, Any]:
+    # A double tap must not start the same lot twice.
+    if lot_id in _lots_starting:
+        return {"handled": True, "command": "tender_go", "lot": lot_id, "skipped": "already_starting"}
+    _lots_starting.add(lot_id)
+    try:
+        return await _tender_go(lot_id, who, from_chat)
+    finally:
+        _lots_starting.discard(lot_id)
+
+
+async def _tender_go(lot_id: str, who: str, from_chat: str) -> Dict[str, Any]:
     lot = await tender_lot_info(lot_id)
     in_sheet = await asyncio.to_thread(set_tender_status_sync, lot_id, TENDER_STATUS_GO, who)
     started = await asyncio.to_thread(tender_start.start, lot, who)
@@ -3192,9 +3206,13 @@ async def handle_tender_callback(callback: Dict[str, Any]) -> Dict[str, Any]:
                                             reply_to=message.get("message_id"))
             return {"handled": True, "command": "task_done", "task": ref}
         await coordinator.telegram.answer_callback(callback["id"], "Принято")
-        await coordinator.telegram.call("editMessageReplyMarkup", {
-            "chat_id": message["chat"]["id"], "message_id": message["message_id"],
-            "reply_markup": {"inline_keyboard": []}})
+        # Only this lot's buttons go away; the other lots of a list keep theirs.
+        keyboard = ((message.get("reply_markup") or {}).get("inline_keyboard") or [])
+        kept = remove_lot_buttons(keyboard, ref)
+        if kept != keyboard:
+            await coordinator.telegram.call("editMessageReplyMarkup", {
+                "chat_id": message["chat"]["id"], "message_id": message["message_id"],
+                "reply_markup": {"inline_keyboard": kept}})
         if action == "no":
             return await tender_decline(ref, who, chat_id)
         return await tender_go(ref, who, chat_id)

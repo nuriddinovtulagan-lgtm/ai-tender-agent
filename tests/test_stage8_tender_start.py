@@ -90,3 +90,17 @@ def test_control_texts_mention_people():
     late = [{"ID": "T2", "Задача": "Лот 1: Рассчитать цену", "Срок": "2026-12-03 10:00", "Ответственный": "Бухгалтер"}]
     text = control.tasks_text([], late, NOW)
     assert "Просрочено" in text and "@Iness_Shin" in text and "@ocean_lotgistics" in text
+
+
+def test_one_decision_keeps_other_buttons():
+    from trans_ocean.tender_start import TenderControl, fmt_amount, remove_lot_buttons
+    base, intake, _, _ = make()
+    control = TenderControl(intake, None, "-1", "-2", lambda: [], lambda: {}, lambda *a: None)
+    lots = [{"lot_id": str(500000 + i), "title": f"Лот {i}", "amount": "180000000", "currency": "So'm"}
+            for i in range(12)]
+    text, keyboard = control.decision_text(lots, NOW)
+    assert len(keyboard) == 12 and "180 000 000" in text and "и ещё" not in text
+    kept = remove_lot_buttons(keyboard, "500000")
+    assert len(kept) == 11 and all("500000" not in b["callback_data"] for row in kept for b in row)
+    assert remove_lot_buttons(kept, "999") == kept
+    assert fmt_amount("3339") == "3 339" and fmt_amount("") == ""
