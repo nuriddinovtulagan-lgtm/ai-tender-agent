@@ -638,6 +638,7 @@ class DocIntake:
         self.last_result: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
         self._albums: Dict[str, Dict[str, Any]] = {}
+        self._done_day = ""
 
     # ---- setup / helpers
     def _base(self) -> Base:
@@ -1042,15 +1043,20 @@ class DocIntake:
             return {"skipped": "not_time"}
         if self._lock.locked():
             return {"skipped": "busy"}
+        day = now.strftime('%Y-%m-%d')
+        if not force and self._done_day == day:
+            return {"skipped": "already_sent_today"}      # no Sheets read: Google allows ~60 reads a minute
         async with self._lock:
-            key = f"doc_intake:reminder:{now.strftime('%Y-%m-%d')}"
+            key = f"doc_intake:reminder:{day}"
             registry = await asyncio.to_thread(self.registry_load)
             if not force and key in registry:
+                self._done_day = day
                 return {"skipped": "already_sent_today"}
             text = await asyncio.to_thread(self.reminder_text, now)
             if text:
                 await self.telegram.send(text, chat_id=self.chat_id)
             await asyncio.to_thread(self.registry_save, key, "sent" if text else "empty",
                                     "Напоминание Документоведа")
+            self._done_day = day
             self.last_result = {"time": stamp(), "sent": bool(text), "chars": len(text)}
             return self.last_result

@@ -71,7 +71,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from trans_ocean.base import Base
+from trans_ocean.base import Base, stamp
 from trans_ocean.coordinator import Coordinator, Settings as CoordinatorSettings
 from trans_ocean.sales import Mailer, SalesAgent, SalesSettings
 from trans_ocean.economist import Economist
@@ -84,6 +84,9 @@ from trans_ocean.telegram import Telegram
 from trans_ocean.doc_intake import (HELP as INTAKE_HELP, DocIntake, file_text as intake_file_text, is_tz,
                                    message_file)
 from trans_ocean.tender_check import TenderChecker
+from trans_ocean.tender_start import (STATUS_GO as TENDER_STATUS_GO, STATUS_NO as TENDER_STATUS_NO, TenderStart,
+                                      buttons_for_lot as tender_buttons_for_lot,
+                                      parse_callback as parse_tender_callback, parse_lot_ref)
 
 try:
     import gspread
@@ -240,6 +243,8 @@ DISPATCHER_ENABLED = os.getenv("DISPATCHER_ENABLED", "true").lower() in {"1", "t
 DOCS_CHAT_ID = os.getenv("DOCS_CHAT_ID", "").strip()
 DOC_INTAKE_ENABLED = os.getenv("DOC_INTAKE_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 DOC_REMINDER_HOUR = int(os.getenv("DOC_REMINDER_HOUR", "10"))
+# V46: "Участвуем" button / command starts the preparation of an application.
+TENDER_START_ENABLED = os.getenv("TENDER_START_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 TG_API_ID = os.getenv("TG_API_ID", "").strip()
 TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
 TG_SESSION = os.getenv("TG_SESSION", "").strip()
@@ -1112,18 +1117,25 @@ def load_active_tenders_sync() -> List[Dict[str, Any]]:
     return active
 
 
-async def send_plain_telegram(client: httpx.AsyncClient, text: str) -> bool:
+def lot_buttons_markup(lot_id: Any) -> Optional[Dict[str, Any]]:
+    """V46: "Участвуем / Не участвуем" under every tender message."""
+    lot = parse_lot_ref(str(lot_id or "")) if lot_id else ""
+    return {"inline_keyboard": tender_buttons_for_lot(lot)} if lot and TENDER_START_ENABLED else None
+
+
+async def send_plain_telegram(client: httpx.AsyncClient, text: str, lot_id: Any = None) -> bool:
     if not BOT_TOKEN or not CHAT_ID:
         return False
-    response = await client.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={
-            "chat_id": CHAT_ID,
-            "text": text[:4096],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-    )
+    payload: Dict[str, Any] = {
+        "chat_id": CHAT_ID,
+        "text": text[:4096],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    markup = lot_buttons_markup(lot_id)
+    if markup:
+        payload["reply_markup"] = markup
+    response = await client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
     response.raise_for_status()
     return bool(response.json().get("ok"))
 
@@ -1231,7 +1243,8 @@ async def process_follow_up_reminders(client: httpx.AsyncClient) -> Dict[str, An
             key = f"deadline:{tender['stable_key']}:{tender['deadline'].date().isoformat()}:{days_left}"
             if key in registry:
                 continue
-            if await send_plain_telegram(client, deadline_alert_text(tender, days_left)):
+            if await send_plain_telegram(client, deadline_alert_text(tender, days_left),
+                                         lot_id=tender.get("url") or tender.get("lot_id")):
                 await asyncio.to_thread(
                     save_reminder_registry_entry_sync,
                     key, "sent", f"Напоминание за {days_left} дней",
@@ -1856,15 +1869,16 @@ async def send_telegram(client: httpx.AsyncClient, item: Dict[str, Any]) -> bool
         f"🔗 {esc(item.get('url'))}"
     )
 
-    response = await client.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={
-            "chat_id": CHAT_ID,
-            "text": text[:4096],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-    )
+    payload: Dict[str, Any] = {
+        "chat_id": CHAT_ID,
+        "text": text[:4096],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    markup = lot_buttons_markup(item.get("lot_id"))
+    if markup:
+        payload["reply_markup"] = markup
+    response = await client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
     response.raise_for_status()
     return bool(response.json().get("ok"))
 
@@ -2399,6 +2413,7 @@ doc_intake = DocIntake(open_base, coordinator.telegram, docs_chat_id=DOCS_CHAT_I
                        reminder_hour=DOC_REMINDER_HOUR)
 tender_checker = TenderChecker(doc_intake)
 doc_intake.tender_checker = tender_checker
+tender_start = TenderStart(doc_intake)
 lawyer = LawyerAgent(open_base, lambda base: document_agent._tender_tables(base))
 marketing = MarketingAgent(open_base, coordinator.telegram,
                            registry_load=load_reminder_registry_sync,
@@ -2964,6 +2979,166 @@ async def handle_doc_intake(message: Dict[str, Any], text: str) -> Optional[Dict
     return None
 
 
+def _tender_chats() -> Set[str]:
+    return {c for c in (str(CHAT_ID), str(MANAGEMENT_CHAT_ID), DOCS_CHAT_ID) if c}
+
+
+def _who(user: Dict[str, Any]) -> str:
+    name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x)
+    if user.get("username"):
+        name = f"{name} (@{user['username']})" if name else f"@{user['username']}"
+    return name or str(user.get("id", ""))
+
+
+def tender_row_sync(lot_id: str) -> Tuple[Any, int, Dict[str, str]]:
+    """(worksheet, row number, record) of a lot in "Тендеры"; row 0 when it is not there."""
+    worksheet = open_worksheet()
+    if worksheet is None:
+        return None, 0, {}
+    values = worksheet.get_all_values()
+    if not values:
+        return worksheet, 0, {}
+    header = [str(h).strip() for h in values[0]]
+    for number, row in enumerate(values[1:], start=2):
+        record = {h: (row[i].strip() if i < len(row) else "") for i, h in enumerate(header)}
+        ids = {record.get("ID", ""), normalize_sheet_lot_id(record.get("Ссылка")) or "",
+               normalize_sheet_lot_id(record.get("Stable Key")) or ""}
+        if lot_id in ids:
+            return worksheet, number, record
+    return worksheet, 0, {}
+
+
+def set_tender_status_sync(lot_id: str, status: str, who: str) -> bool:
+    worksheet, number, record = tender_row_sync(lot_id)
+    if not number:
+        return False
+    header = [str(h).strip() for h in worksheet.row_values(1)]
+    for column, value in (("Статус", status), ("Решение", f"{status} — {who}"), ("Дата обновления", stamp())):
+        if column in header:
+            worksheet.update_cell(number, header.index(column) + 1, value)
+    return True
+
+
+async def tender_lot_info(lot_id: str) -> Dict[str, Any]:
+    """Lot data from "Тендеры"; if the lot is not there, from UZEX."""
+    _, number, record = await asyncio.to_thread(tender_row_sync, lot_id)
+    if number:
+        return {"lot_id": lot_id, "title": record.get("Название"), "customer": record.get("Заказчик"),
+                "amount": record.get("Сумма"), "currency": record.get("Валюта") or "UZS",
+                "deadline": parse_deadline(record.get("Срок окончания")),
+                "url": record.get("Ссылка") or f"{UZEX_SITE_BASE}/lot/{lot_id}"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS), follow_redirects=True) as client:
+            item = await fetch_trade_detail(client, {"lot_id": lot_id})
+        return {"lot_id": lot_id, "title": item.get("title"), "customer": item.get("customer"),
+                "amount": item.get("amount"), "currency": item.get("currency") or "UZS",
+                "deadline": parse_deadline(item.get("end_date")), "url": f"{UZEX_SITE_BASE}/lot/{lot_id}"}
+    except Exception:
+        logger.exception("Lot %s not loaded from UZEX", lot_id)
+        return {"lot_id": lot_id, "title": f"Лот {lot_id}", "url": f"{UZEX_SITE_BASE}/lot/{lot_id}"}
+
+
+async def tender_spec_check(lot: Dict[str, Any], chat_id: str) -> None:
+    """Download the lot's documents from UZEX; if one is the technical specification, check it."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS), follow_redirects=True) as client:
+            item = await fetch_trade_detail(client, {"lot_id": lot["lot_id"]})
+            docs = [d for d in (item.get("documents") or []) if isinstance(d, dict) and d.get("url")]
+            docs.sort(key=lambda d: 0 if is_tz(str(d.get("name", "")), str(d.get("name", ""))) else 1)
+            texts = []
+            for d in docs[:4]:
+                name = str(d.get("name") or "")
+                if not re.search(r"\.(pdf|docx)$", name.lower() + " " + str(d["url"]).lower().split("?")[0]):
+                    continue
+                response = await client.get(d["url"])
+                if response.status_code != 200 or len(response.content) > 20 * 1024 * 1024:
+                    continue
+                text = await asyncio.to_thread(intake_file_text, response.content, name or "file.pdf", "")
+                if text.strip():
+                    texts.append(text)
+                    if is_tz("", name, text):
+                        break
+        body = "\n".join(texts)
+        if len(body) < 300:
+            await coordinator.telegram.send(
+                "📎 ТЗ с площадки скачать не удалось. Скачайте его на UZEX и пришлите в эту группу — "
+                "бот сверит требования с базой.", chat_id=chat_id)
+            return
+        report = await asyncio.to_thread(tender_checker.check, body, str(lot.get("title") or lot["lot_id"])[:80])
+        await coordinator.telegram.send(report, chat_id=chat_id)
+    except Exception as exc:
+        logger.exception("Spec check of lot %s failed", lot.get("lot_id"))
+        await coordinator.telegram.send(
+            f"📎 ТЗ проверить не удалось ({html.escape(str(exc))[:150]}). Пришлите его в эту группу файлом.",
+            chat_id=chat_id)
+
+
+async def tender_go(lot_id: str, who: str, from_chat: str) -> Dict[str, Any]:
+    lot = await tender_lot_info(lot_id)
+    in_sheet = await asyncio.to_thread(set_tender_status_sync, lot_id, TENDER_STATUS_GO, who)
+    started = await asyncio.to_thread(tender_start.start, lot, who)
+    text, buttons = await asyncio.to_thread(tender_start.plan_message, lot, started["tasks"], who)
+    team_chat = DOCS_CHAT_ID or str(MANAGEMENT_CHAT_ID)
+    await coordinator.telegram.send(text, buttons=buttons, chat_id=team_chat)
+    if from_chat != team_chat:
+        await coordinator.telegram.send(
+            f"✅ <b>Участвуем</b>: {html.escape(str(lot.get('title') or lot_id))[:200]}\n"
+            f"Решение: {html.escape(who)}. План и задачи отправлены в группу документов"
+            + ("" if in_sheet else " (в листе «Тендеры» лота нет — статус не отмечен)") + ".",
+            chat_id=from_chat)
+    task = asyncio.create_task(tender_spec_check(lot, team_chat))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return {"handled": True, "command": "tender_go", "lot": lot_id, "tasks": len(started["tasks"])}
+
+
+async def tender_decline(lot_id: str, who: str, chat_id: str) -> Dict[str, Any]:
+    in_sheet = await asyncio.to_thread(set_tender_status_sync, lot_id, TENDER_STATUS_NO, who)
+    base = await asyncio.to_thread(doc_intake._base)
+    await asyncio.to_thread(base.log, "Координатор", "Не участвуем", f"Лот {lot_id} — {who}", lot_id)
+    await coordinator.telegram.send(
+        f"❌ Лот {html.escape(lot_id)}: не участвуем ({html.escape(who)})."
+        + (" Напоминаний о сроке больше не будет." if in_sheet else ""), chat_id=chat_id)
+    return {"handled": True, "command": "tender_no", "lot": lot_id}
+
+
+async def handle_tender_callback(callback: Dict[str, Any]) -> Dict[str, Any]:
+    parsed = parse_tender_callback(str(callback.get("data", "")))
+    message = callback.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    if not parsed or chat_id not in _tender_chats():
+        await coordinator.telegram.answer_callback(callback["id"], "Кнопка здесь не работает")
+        return {"handled": False}
+    action, ref = parsed
+    who = _who(callback.get("from") or {})
+    try:
+        if action == "done":
+            task, still = await asyncio.to_thread(tender_start.done, ref, who)
+            if task is None:
+                await coordinator.telegram.answer_callback(callback["id"], "Задача не найдена")
+                return {"handled": False}
+            await coordinator.telegram.answer_callback(callback["id"], "Отмечено: сделано")
+            keyboard = ((message.get("reply_markup") or {}).get("inline_keyboard") or [])
+            keyboard = [row for row in keyboard if not any(b.get("callback_data") == callback.get("data") for b in row)]
+            await coordinator.telegram.call("editMessageReplyMarkup", {
+                "chat_id": message["chat"]["id"], "message_id": message["message_id"],
+                "reply_markup": {"inline_keyboard": keyboard}})
+            await coordinator.telegram.send(tender_start.done_text(task, still, who), chat_id=chat_id,
+                                            reply_to=message.get("message_id"))
+            return {"handled": True, "command": "task_done", "task": ref}
+        await coordinator.telegram.answer_callback(callback["id"], "Принято")
+        await coordinator.telegram.call("editMessageReplyMarkup", {
+            "chat_id": message["chat"]["id"], "message_id": message["message_id"],
+            "reply_markup": {"inline_keyboard": []}})
+        if action == "no":
+            return await tender_decline(ref, who, chat_id)
+        return await tender_go(ref, who, chat_id)
+    except Exception as exc:
+        logger.exception("Tender callback failed")
+        await coordinator.telegram.send(f"⚠️ Ошибка: {html.escape(str(exc))[:300]}", chat_id=chat_id)
+        return {"handled": False, "error": str(exc)}
+
+
 @app.get("/documents/status")
 async def documents_status() -> Dict[str, Any]:
     return {"enabled": DOC_INTAKE_ENABLED, "docs_chat_configured": bool(DOCS_CHAT_ID),
@@ -2984,6 +3159,8 @@ async def telegram_webhook(request: Request,
         raise HTTPException(status_code=403, detail="bad secret")
     update = await request.json()
     callback = update.get("callback_query") or {}
+    if TENDER_START_ENABLED and str(callback.get("data", "")).startswith("t:"):
+        return await handle_tender_callback(callback)
     if str(callback.get("data", "")).startswith("l:"):
         chat_id = str(((callback.get("message") or {}).get("chat") or {}).get("id", ""))
         if chat_id != str(MANAGEMENT_CHAT_ID):
@@ -3004,6 +3181,20 @@ async def telegram_webhook(request: Request,
             f"Название: {html.escape(str(chat.get('title') or chat.get('first_name') or ''))}",
             chat_id=str(chat.get("id", "")))
         return {"handled": True, "command": "chatid"}
+    if TENDER_START_ENABLED and re.match(r"/(uchastvuem|neuchastvuem|участвуем)(@\w+)?\b", text.lower()):
+        chat_id = str((message.get("chat") or {}).get("id", ""))
+        if chat_id not in _tender_chats():
+            return {"handled": False, "reason": "wrong_chat"}
+        lot_id = parse_lot_ref(text)
+        if not lot_id:
+            await coordinator.telegram.send(
+                "Напишите номер лота или ссылку: <code>/uchastvuem 527521</code> "
+                "или <code>/uchastvuem https://etender.uzex.uz/lot/527521</code>", chat_id=chat_id)
+            return {"handled": True, "command": "uchastvuem_help"}
+        who = _who(message.get("from") or {})
+        if text.lower().startswith("/neuchastvuem"):
+            return await tender_decline(lot_id, who, chat_id)
+        return await tender_go(lot_id, who, chat_id)
     if DOC_INTAKE_ENABLED and message:
         handled = await handle_doc_intake(message, text)
         if handled is not None:
