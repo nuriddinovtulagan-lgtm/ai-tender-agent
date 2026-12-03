@@ -130,6 +130,8 @@ UZEX_GET_TRADE_URL = os.getenv(
     f"{UZEX_API_BASE}/api/common/GetTrade",
 ).strip()
 UZEX_TYPE_ID = int(os.getenv("UZEX_TYPE_ID", "1"))
+# V45.5: etender.uzex.uz has several lists: 1 = best offers (~800 lots), 2 = tenders. Both are read.
+UZEX_TYPE_IDS = [int(t) for t in re.findall(r"\d+", os.getenv("UZEX_TYPE_IDS", "")) ] or sorted({UZEX_TYPE_ID, 2})
 UZEX_SYSTEM_ID = int(os.getenv("UZEX_SYSTEM_ID", "0"))
 
 # V44: second source — the state procurement portal xarid.icppa.uz. Its public API lists
@@ -179,6 +181,9 @@ WARMUP_SECONDS = max(0, int(os.getenv("WARMUP_SECONDS", "45")))
 SCAN_ON_STARTUP = os.getenv("SCAN_ON_STARTUP", "false").lower() in {"1", "true", "yes", "on"}
 UZEX_PAGE_SIZE = max(20, int(os.getenv("UZEX_PAGE_SIZE", "100")))
 MAX_PAGES = max(1, int(os.getenv("MAX_PAGES", "5")))
+# V45.5: the list is ordered oldest first, so 5 pages of 100 cut off the newest lots
+# (on 03.12.2026 there were 789). The whole list is read; this is only a safety cap.
+UZEX_MAX_PAGES = max(MAX_PAGES, int(os.getenv("UZEX_MAX_PAGES", "30")))
 REQUEST_TIMEOUT_SECONDS = max(5, int(os.getenv("REQUEST_TIMEOUT_SECONDS", "30")))
 SCAN_TIMEOUT_SECONDS = max(60, int(os.getenv("SCAN_TIMEOUT_SECONDS", "300")))
 DETAIL_CONCURRENCY = max(1, min(12, int(os.getenv("DETAIL_CONCURRENCY", "6"))))
@@ -255,6 +260,12 @@ ACCEPT_PHRASES = [
     "transport xizmati", "transport xizmatlari", "logistika",
     "ekspeditorlik", "xalqaro yuk", "avtomobil transport",
     "yetkazib berish bo'yicha transport", "yetkazib berish bo‘yicha transport",
+    # V45.5: Uzbek in Cyrillic — most lots of district customers are written so
+    # ("Юк ташиш хизмати", "тош ташиш ишлари").
+    "юк ташиш", "юкларни ташиш", "юк ташув", "ташиш хизмат", "ташиш иш", "транспорт хизмат",
+    "етказиб бериш хизмат", "етказиб бериш бўйича хизмат", "логистика", "экспедитор",
+    "tashish xizmat", "tashish ish", "yetkazib berish bo'yicha xizmat", "yetkazib berish bo‘yicha xizmat",
+    "yetkazib berish xizmat", "перевозк", "вывоз груз",
 ]
 
 STRONG_REJECT = [
@@ -264,6 +275,9 @@ STRONG_REJECT = [
     "техническое обслуживание автомобиля", "автострахование",
     "шины", "аккумулятор", "ehtiyot qismlar",
     "avtomobil sotib olish",
+    # V45.5: passengers and waste are not our work
+    "пассажир", "yo'lovchi", "yo‘lovchi", "йўловчи", "ўқувчиларни ташиш", "o'quvchilarni tashish",
+    "чиқинди", "chiqindi", "мусор", "отход", "ходимларни ташиш", "xodimlarni tashish", "avtobus", "автобус",
 ]
 
 
@@ -1265,11 +1279,11 @@ async def http_json(
     raise RuntimeError(f"{method} {url} failed: {last_error}")
 
 
-def trade_list_payload(page: int) -> Dict[str, Any]:
+def trade_list_payload(page: int, type_id: Optional[int] = None) -> Dict[str, Any]:
     start_row = ((page - 1) * UZEX_PAGE_SIZE) + 1
     end_row = start_row + UZEX_PAGE_SIZE - 1
     return {
-        "TypeId": UZEX_TYPE_ID,
+        "TypeId": UZEX_TYPE_ID if type_id is None else type_id,
         "From": start_row,
         "To": end_row,
         "System_Id": UZEX_SYSTEM_ID,
@@ -1280,34 +1294,43 @@ async def fetch_trade_list(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
     rows_all: List[Dict[str, Any]] = []
     seen: Set[str] = set()
 
-    for page in range(1, MAX_PAGES + 1):
-        data = await http_json(
-            client,
-            "POST",
-            UZEX_TRADE_LIST_URL,
-            json_body=trade_list_payload(page),
-        )
-        rows = find_first_list(data)
-        logger.info("UZEX page %s: %s rows", page, len(rows))
-        if not rows:
-            break
+    for type_id in UZEX_TYPE_IDS:
+        for page in range(1, UZEX_MAX_PAGES + 1):
+            try:
+                data = await http_json(
+                    client,
+                    "POST",
+                    UZEX_TRADE_LIST_URL,
+                    json_body=trade_list_payload(page, type_id),
+                )
+            except Exception:
+                if type_id == UZEX_TYPE_IDS[0] and page == 1:
+                    raise
+                logger.exception("UZEX type %s page %s failed", type_id, page)
+                break
+            rows = find_first_list(data)
+            logger.info("UZEX type %s page %s: %s rows", type_id, page, len(rows))
+            if not rows:
+                break
 
-        added = 0
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            lot_id, lot_no = extract_lot_identity(row)
-            marker = lot_id or lot_no or hashlib.md5(
-                json.dumps(row, ensure_ascii=False, sort_keys=True).encode()
-            ).hexdigest()
-            if marker in seen:
-                continue
-            seen.add(marker)
-            rows_all.append(row)
-            added += 1
+            added = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                lot_id, lot_no = extract_lot_identity(row)
+                marker = lot_id or lot_no or hashlib.md5(
+                    json.dumps(row, ensure_ascii=False, sort_keys=True).encode()
+                ).hexdigest()
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                rows_all.append(row)
+                added += 1
 
-        if added == 0 or len(rows) < UZEX_PAGE_SIZE:
-            break
+            total = rows[-1].get("total_count") if isinstance(rows[-1], dict) else None
+            if added == 0 or len(rows) < UZEX_PAGE_SIZE or (
+                    isinstance(total, int) and page * UZEX_PAGE_SIZE >= total):
+                break
 
     return rows_all
 
