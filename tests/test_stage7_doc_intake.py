@@ -275,3 +275,13 @@ def test_tz_detection_and_delete():
     assert "Убрал" in intake.correct("960", "удалить", "Карим")
     assert base.find("Документы", "ID", info["id"])["Статус проверки"] == "Удалён"
     assert "с ошибками" not in intake.reminder_text(NOW)
+
+
+def test_role_written_in_own_words():
+    staff = [{"Роль": "Расчитать Цену", "Имя": "Nuriddin", "Telegram": "@nurik6354"},
+             {"Роль": "Расчитать Цену", "Имя": "Отабек", "Telegram": "@otabek123321"},
+             {"Роль": "Сотрудник по документам", "Telegram": "@sev7371"},
+             {"Роль": "Бухгалтер", "Telegram": "@Iness_Shin"}]
+    assert DocIntake.mention(staff, "Экономист") == "@nurik6354, @otabek123321"
+    assert DocIntake.mention(staff, "Бухгалтер") == "@Iness_Shin"
+    assert DocIntake.mention(staff, "Сотрудник по документам") == "@sev7371"

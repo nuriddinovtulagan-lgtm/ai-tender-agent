@@ -588,6 +588,28 @@ def driver_status(drivers: List[Dict[str, str]], now: Optional[datetime] = None)
     }
 
 
+# Roles may be written in the sheet in the employee's own words: "Расчитать цену" is the Экономист.
+ROLE_WORDS = {
+    ROLE_PRICE: ("эконом", "цен", "narx", "price"),
+    ROLE_DOCS: ("документ", "hujjat"),
+    ROLE_DISPATCH: ("диспетч", "dispetch", "машин"),
+    ROLE_ACCOUNT: ("бухгалт", "buxgalter", "hisobchi"),
+    ROLE_OWNER: ("владел", "директор", "руковод", "rahbar", "direktor"),
+}
+
+
+def role_matches(written: str, role: str) -> bool:
+    w, r = (written or "").strip().lower(), (role or "").strip().lower()
+    if not w:
+        return False
+    if w == r:
+        return True
+    for canonical, words in ROLE_WORDS.items():
+        if canonical.lower() == r:
+            return any(k in w for k in words)
+    return False
+
+
 def short_list(items: List[str], n: int = 8) -> str:
     items = list(items)
     more = f" и ещё {len(items) - n}" if len(items) > n else ""
@@ -669,7 +691,7 @@ class DocIntake:
         role = DocIntake.LEGACY_ROLES.get((role or "").strip().lower(), role)
         people: List[str] = []
         for r in staff:
-            if (r.get("Роль") or "").strip().lower() != role.lower():
+            if not role_matches(r.get("Роль") or "", role):
                 continue
             cell = (r.get("Telegram") or "").strip() or (r.get("Имя") or "").strip()
             for part in re.split(r"[/,;]|\s+(?=@)", cell):
