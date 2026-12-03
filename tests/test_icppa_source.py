@@ -137,6 +137,7 @@ def test_full_scan_sends_icppa_lots_once(monkeypatch):
         return {"errors": []}
 
     monkeypatch.setattr(m, "fetch_trade_list", no_uzex)
+    monkeypatch.setattr(m, "ICPPA_ENABLED", True)
     monkeypatch.setattr(m, "collect_icppa_items", collect)
     monkeypatch.setattr(m, "load_permanent_seen_keys_sync", seen)
     monkeypatch.setattr(m, "load_local_seen_keys", lambda: set())
@@ -168,6 +169,7 @@ def test_icppa_failure_does_not_stop_uzex(monkeypatch):
         return None
 
     monkeypatch.setattr(m, "fetch_trade_list", no_uzex)
+    monkeypatch.setattr(m, "ICPPA_ENABLED", True)
     monkeypatch.setattr(m, "collect_icppa_items", broken)
     monkeypatch.setattr(m, "load_permanent_seen_keys_sync", lambda: set())
     monkeypatch.setattr(m, "process_follow_up_reminders", reminders)
