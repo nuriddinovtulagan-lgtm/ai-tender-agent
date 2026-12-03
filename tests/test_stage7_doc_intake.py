@@ -156,7 +156,7 @@ def test_tender_check_tasks_and_recheck():
     base, intake, checker, _ = make()
     staff = base.records("Сотрудники")
     base.update_fields("Сотрудники", int([s for s in staff if s["Роль"] == "Бухгалтер"][0]["_row"]),
-                       {"Telegram": "buh_ali"})
+                       {"Telegram": "@buh_ali"})
     report = checker.check(TZ_TEXT, "Узбектелеком 2027", due="2026-12-20")
     assert "❌ Разрешение на тяжеловесные" in report and "@buh_ali" in report
     assert "в базе только лицензия на городские" in report
@@ -225,3 +225,15 @@ def test_gps_contract_lists_trucks_from_file():
     _, info = intake.file_document(msg("договор GPS", 40), text)
     assert {m["Госномер"] for m in base.records("Машины")} == {"01A123BC", "01B456CD", "10777AAA"}
     assert all(m["GPS"] == "да" for m in base.records("Машины"))
+
+
+def test_mention_several_people():
+    staff = [{"Роль": "Сотрудник по документам", "Имя": "Sevara", "Telegram": "@sev7371"},
+             {"Роль": "Диспетчер", "Имя": "Nuriddin /Sevara /отабек", "Telegram": "Nuriddin /@sev7371"},
+             {"Роль": "Бухгалтер", "Имя": "Инесса Шин", "Telegram": "@Iness_Shin/@other_acc"},
+             {"Роль": "Сотрудник по документам", "Имя": "", "Telegram": "Nuriddin"},
+             {"Роль": "Владелец", "Имя": "", "Telegram": ""}]
+    assert DocIntake.mention(staff, "Сотрудник по документам") == "@sev7371, Nuriddin"
+    assert DocIntake.mention(staff, "Диспетчер") == "Nuriddin, @sev7371"
+    assert DocIntake.mention(staff, "Бухгалтер") == "@Iness_Shin, @other_acc"
+    assert DocIntake.mention(staff, "Владелец") == "Владелец"
