@@ -248,3 +248,14 @@ def test_big_file_without_caption_uses_file_name():
     assert info["kind"] == "reference" and not info["errors"]
     assert "больше 20 МБ" in reply and "по названию файла" in reply
     assert base.find("Документы", "ID", info["id"])["Тип"] == "Опыт работы / отзывы"
+
+
+def test_latin_file_names_and_legacy_role():
+    from trans_ocean.doc_intake import detect_kind
+    assert detect_kind("prikaz direktor").code == "order"
+    assert detect_kind("GPS dogovor").code == "gps"
+    assert detect_kind("polis osgo 01A123BC").code == "osgo"
+    assert detect_kind("spravka nalog").code == "tax"
+    assert detect_kind("texpasport isuzu").code == "tech_passport"
+    staff = [{"Роль": "Сотрудник по документам", "Telegram": "@sev7371"}]
+    assert DocIntake.mention(staff, "Тендерный специалист") == "@sev7371"

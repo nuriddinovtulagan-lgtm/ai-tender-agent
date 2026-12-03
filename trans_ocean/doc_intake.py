@@ -78,35 +78,40 @@ KINDS: List[Kind] = [
     Kind("permit_heavy", "Разрешение на тяжеловесные и крупногабаритные грузы",
          ("тяжелов", "негабарит", "крупногабарит", "og'ir yuk", "ogir yuk", "og‘ir yuk", "yirik hajm"),
          ROLE_DOCS, needs_expiry=True),
-    Kind("license", "Лицензия на перевозку грузов", ("лицензи", "litsenziya", "litsenziy"), ROLE_DOCS),
+    Kind("order", "Приказ / протокол о назначении директора",
+         ("приказ", "prikaz", "buyruq", "протокол", "protokol", "назначени", "tayinla"), ROLE_DOCS),
+    Kind("license", "Лицензия на перевозку грузов", ("лицензи", "litsenziya", "litsenziy", "licenz", "license"),
+         ROLE_DOCS),
     Kind("osgo", "Полис ОСГО", ("осго", "osgo", "осаго", "osago"), ROLE_DISPATCH,
          needs_expiry=True, needs_plate=True),
     Kind("cargo_insurance", "Страхование грузов",
-         ("страхован", "страховк", "sug'urta", "sugurta", "sug‘urta", "полис груз"), ROLE_ACCOUNT, needs_expiry=True),
-    Kind("techinspection", "Техосмотр", ("техосмотр", "тех осмотр", "texko'rik", "texkorik", "texnik ko'rik"),
+         ("страхован", "страховк", "sug'urta", "sugurta", "sug‘urta", "полис груз", "straxov", "strahov",
+          "polis gruz"), ROLE_ACCOUNT, needs_expiry=True),
+    Kind("techinspection", "Техосмотр", ("техосмотр", "тех осмотр", "texko'rik", "texkorik", "texnik ko'rik", "texosmotr", "tehosmotr"),
          ROLE_DISPATCH, needs_expiry=True, needs_plate=True),
-    Kind("tech_passport", "Техпаспорт", ("техпаспорт", "тех паспорт", "texpasport", "texpassport", "qayd guvoh",
+    Kind("tech_passport", "Техпаспорт", ("техпаспорт", "тех паспорт", "texpasport", "texpassport", "tehpasport", "qayd guvoh",
                                           "регистрации тс", "регистрации транспорт"), ROLE_DISPATCH, needs_plate=True),
     Kind("gps", "GPS-мониторинг", ("gps", "жпс", "трекер", "мониторинг транспорт"), ROLE_DISPATCH),
-    Kind("med", "Медсправка водителя", ("медсправ", "медосмотр", "мед справ", "tibbiy"), ROLE_DISPATCH,
+    Kind("med", "Медсправка водителя", ("медсправ", "медосмотр", "мед справ", "tibbiy", "medspravka", "medosmotr"), ROLE_DISPATCH,
          needs_expiry=True, driver=True),
-    Kind("driver_license", "Водительские права", ("права", "водительск", "haydovchilik", "haydovchi guvoh",
+    Kind("driver_license", "Водительские права", ("права", "водительск", "haydovchilik", "haydovchi guvoh", "prava", "voditel",
                                                   "вод. удостов", "удостоверени"), ROLE_DISPATCH,
          needs_expiry=True, driver=True),
-    Kind("tax", "Справка об отсутствии налоговой задолженности", ("налог", "soliq"), ROLE_ACCOUNT, needs_expiry=True),
+    Kind("tax", "Справка об отсутствии налоговой задолженности", ("налог", "soliq", "nalog"), ROLE_ACCOUNT, needs_expiry=True),
     Kind("mib", "Справка MIB (нет долгов по исполнительным документам)", ("mib", "миб", "принудит", "majburiy ijro"),
          ROLE_ACCOUNT, needs_expiry=True),
     Kind("balance", "Бухгалтерский баланс / финансовая отчётность", ("баланс", "balans", "финансов", "moliyaviy hisobot"),
          ROLE_ACCOUNT),
     Kind("contract_partner", "Договор сотрудничества с перевозчиком",
-         ("сотрудничеств", "hamkorlik", "договор с перевозчик", "договор перевозчик"), ROLE_DISPATCH, needs_expiry=True),
-    Kind("lease", "Договор аренды", ("аренд", "ijara"), ROLE_DOCS, needs_expiry=True),
-    Kind("certificate", "Свидетельство о госрегистрации", ("свидетельств", "guvohnoma", "гувоҳнома"), ROLE_DOCS),
+         ("сотрудничеств", "hamkorlik", "договор с перевозчик", "договор перевозчик", "sotrudnichest",
+          "dogovor perevozchik"), ROLE_DISPATCH, needs_expiry=True),
+    Kind("lease", "Договор аренды", ("аренд", "ijara", "arenda"), ROLE_DOCS, needs_expiry=True),
+    Kind("certificate", "Свидетельство о госрегистрации", ("свидетельств", "guvohnoma", "гувоҳнома", "svidetelstv"), ROLE_DOCS),
     Kind("charter", "Устав", ("устав", "ustav", "nizom"), ROLE_DOCS),
-    Kind("eds", "ЭЦП директора", ("эцп", "eri kalit", "электронн"), ROLE_DOCS, needs_expiry=True),
+    Kind("eds", "ЭЦП директора", ("эцп", "eri kalit", "электронн", "ecp"), ROLE_DOCS, needs_expiry=True),
     Kind("reference", "Опыт работы / отзывы", ("отзыв", "рекоменд", "референс", "tavsiya", "опыт работ",
                                                "tajriba", "портфолио"), ROLE_DOCS),
-    Kind("contract", "Договор", ("договор", "shartnoma", "контракт"), ROLE_DOCS),
+    Kind("contract", "Договор", ("договор", "shartnoma", "контракт", "dogovor", "kontrakt"), ROLE_DOCS),
 ]
 KIND_BY_CODE = {k.code: k for k in KINDS}
 OTHER = Kind("other", "Прочий документ", (), ROLE_DOCS)
@@ -636,11 +641,14 @@ class DocIntake:
         rows = [{"Роль": role, "Отвечает за": what} for role, what in DEFAULT_STAFF if role not in known]
         return {STAFF_SHEET: base.append_many(STAFF_SHEET, rows)} if rows else {}
 
+    LEGACY_ROLES = {"тендерный специалист": ROLE_DOCS}
+
     @staticmethod
     def mention(staff: List[Dict[str, str]], role: str) -> str:
         """Everyone with this role: several rows per role and several people in one cell are allowed
         ("@sev7371, @otabek" or "Nuriddin / @sev7371"). @usernames are mentioned, names without
         a username are written as they are."""
+        role = DocIntake.LEGACY_ROLES.get((role or "").strip().lower(), role)
         people: List[str] = []
         for r in staff:
             if (r.get("Роль") or "").strip().lower() != role.lower():
