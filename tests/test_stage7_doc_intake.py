@@ -259,3 +259,19 @@ def test_latin_file_names_and_legacy_role():
     assert detect_kind("texpasport isuzu").code == "tech_passport"
     staff = [{"Роль": "Сотрудник по документам", "Telegram": "@sev7371"}]
     assert DocIntake.mention(staff, "Тендерный специалист") == "@sev7371"
+
+
+def test_tz_detection_and_delete():
+    from trans_ocean.doc_intake import is_tz
+    assert is_tz("", "Texnik topshiriq_logistika 2026 (1) (1).pdf", "")
+    assert is_tz("", "file.pdf", "O‘zbektelekom AK ... texnik topshirig‘i")
+    assert not is_tz("полис ОСГО", "osgo.pdf", "polis")
+    # a text with "ariza" is not taken for a filled form when the caption says nothing
+    p = parse_caption("", "Buyurtmachidan tashish uchun ariza qabul qilingandan so'ng")
+    assert p.kind.code != "form"
+    base, intake, _, _ = make()
+    _, info = intake.file_document(msg("", 60), "")
+    intake.register_reply(info["id"], 960)
+    assert "Убрал" in intake.correct("960", "удалить", "Карим")
+    assert base.find("Документы", "ID", info["id"])["Статус проверки"] == "Удалён"
+    assert "с ошибками" not in intake.reminder_text(NOW)

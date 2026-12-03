@@ -58,6 +58,17 @@ DEFAULT_STAFF = [
 STATUS_OK = "Принят"
 STATUS_ERR = "Есть ошибки"
 STATUS_FIXED = "Исправлен"
+STATUS_DELETED = "Удалён"
+DELETE_WORDS = ("удалить", "удали", "удалите", "не документ", "ошибочно", "o'chir", "ochir", "delete")
+TZ_KEYS = ("texnik topshiriq", "texnik topshirig", "техническое задание", "техзадание", "техническое задания",
+           "tz ", "тз ")
+
+
+def is_tz(caption: str, file_name: str = "", file_text: str = "") -> bool:
+    """A tender's technical specification: checked against the base, not filed as a company document."""
+    head = " ".join([caption or "", (file_name or "").replace("_", " "), (file_text or "")[:600]]).lower()
+    head = head.replace("‘", "'").replace("’", "'").replace("ʻ", "'")
+    return any(k in head + " " for k in TZ_KEYS)
 
 
 @dataclass(frozen=True)
@@ -130,7 +141,9 @@ HELP = (
     "• <code>лицензия междугородние АТ 123456 от 10.05.2024</code>\n"
     "• <code>заявка Узбектелеком</code> — бот проверит заполненный бланк\n\n"
     "Бот запишет документ в базу и сразу скажет, если что-то не так. "
-    "Исправление — <b>ответом</b> на сообщение бота, например: <code>до 31.12.2027</code>.\n\n"
+    "Исправление — <b>ответом</b> на сообщение бота, например: <code>до 31.12.2027</code>; "
+    "прислали по ошибке — ответьте <code>удалить</code>.\n"
+    "Техническое задание тендера бот узнаёт сам и проверяет, чего нам не хватает.\n\n"
     "Команды: <code>/mashiny</code> — машины, <code>/voditeli</code> — водители, "
     "<code>/documents</code> — сроки документов, <code>/tender</code> (с PDF ТЗ) — что нужно для тендера, "
     "<code>/proverka</code> (с файлом) — проверить бланк без записи, <code>/arhiv</code> — все документы одним архивом."
@@ -305,6 +318,8 @@ def parse_caption(caption: str, file_text: str = "", kind_hint: Optional[Kind] =
     head = (file_text or "")[:3000]
     if kind is None and head:
         kind = detect_kind(head)
+        if kind is not None and kind.code == "form":
+            kind = None                  # "ariza"/"taklif" appear in many texts: a form is named in the caption
         kind_from = "файл" if kind else ""
     p = Parsed(kind=kind or kind_hint or OTHER, kind_from=kind_from, caption=caption)
     dates = find_dates(caption)
@@ -498,7 +513,7 @@ def doc_title(p: Parsed) -> str:
 
 def is_valid_doc(row: Dict[str, str], now: Optional[datetime] = None) -> bool:
     now = now or now_local()
-    if row.get("Статус проверки") == STATUS_ERR:
+    if row.get("Статус проверки") in (STATUS_ERR, STATUS_DELETED):
         return False
     until = parse_date(row.get("Действует до"))
     return until is None or until.date() >= now.date()
@@ -803,7 +818,7 @@ class DocIntake:
         lines.append("")
         if errors:
             lines.append("✏️ Исправьте <b>ответом на это сообщение</b>, например: <code>до 31.12.2027</code>. "
-                         "Если документ не тот — пришлите правильный.")
+                         "Прислали по ошибке — ответьте <code>удалить</code>.")
         else:
             lines.append(f"Записал в «Документы» · {e(record['ID'])}")
         return "\n".join(lines)
@@ -817,6 +832,10 @@ class DocIntake:
                 row = r
         if row is None:
             return None
+        if correction.strip().lower().rstrip(".!") in DELETE_WORDS:
+            base.update_fields(DOC_SHEET, int(row["_row"]), {"Статус проверки": STATUS_DELETED, "Ошибки": ""})
+            base.log(AGENT, "Документ удалён", f"{row.get('Документ')} — {who}", row.get("ID", ""))
+            return f"🗑 Убрал из базы: {html.escape(row.get('Документ', ''))}. Напоминаний по нему не будет."
         old_caption = row.get("Заметки", "")
         p = parse_caption(old_caption)
         if p.kind.code == "form":
@@ -967,7 +986,7 @@ class DocIntake:
                 lines.append(f"• {e(r.get('Документ'))} — {e(r.get('Ошибки'))[:150]} · {e(who)}{ref}")
         expired, soon = [], []
         for r in docs:
-            if r.get("Статус проверки") == STATUS_ERR:
+            if r.get("Статус проверки") in (STATUS_ERR, STATUS_DELETED):
                 continue
             until = parse_date(r.get("Действует до"))
             if until is None:

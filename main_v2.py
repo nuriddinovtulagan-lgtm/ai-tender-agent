@@ -81,7 +81,8 @@ from trans_ocean.marketing import DEFAULT_FEEDS, MarketingAgent
 from trans_ocean.dispatcher import (HELP as DISPATCHER_HELP, DispatcherAgent, NeedPassword,
                                     Settings as DispatcherSettings, TelethonReader)
 from trans_ocean.telegram import Telegram
-from trans_ocean.doc_intake import HELP as INTAKE_HELP, DocIntake, file_text as intake_file_text, message_file
+from trans_ocean.doc_intake import (HELP as INTAKE_HELP, DocIntake, file_text as intake_file_text, is_tz,
+                                   message_file)
 from trans_ocean.tender_check import TenderChecker
 
 try:
@@ -2910,6 +2911,14 @@ async def handle_doc_intake(message: Dict[str, Any], text: str) -> Optional[Dict
             return {"handled": True, "command": "doc_album_page"}
         if has_file and ((in_docs and not low.startswith("/")) or doc_cmd):
             f, body = await _message_text(message)
+            if f and is_tz(text, f.get("name", ""), body):
+                # A technical specification: check it against the base instead of filing it.
+                name = re.sub(r"^/doc(@\w+)?", "", text, flags=re.I).strip() or \
+                    re.sub(r"\s*\(\d+\)", "", f.get("name", "ТЗ").rsplit(".", 1)[0]).replace("_", " ")
+                await _intake_reply(chat_id, "📑 Это техническое задание — сверяю требования с базой…", msg_id)
+                reply = await asyncio.to_thread(tender_checker.check, body, name, "")
+                await _intake_reply(chat_id, reply, msg_id)
+                return {"handled": True, "command": "tender_auto"}
             reply, info = await asyncio.to_thread(doc_intake.file_document, message, body,
                                                   bool(f and f.get("too_big")))
             await asyncio.to_thread(doc_intake.album_document, message, info["id"])
