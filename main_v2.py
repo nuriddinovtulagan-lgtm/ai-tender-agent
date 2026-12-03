@@ -90,7 +90,7 @@ except Exception:
     Credentials = None
 
 
-VERSION = "cargo_v44_1_icppa_headers"
+VERSION = "cargo_v44_2_icppa_off"
 APP_NAME = "AI Tender Agent Cargo V42"
 TZ = timezone(timedelta(hours=5))
 
@@ -132,7 +132,10 @@ UZEX_SYSTEM_ID = int(os.getenv("UZEX_SYSTEM_ID", "0"))
 # V44: second source — the state procurement portal xarid.icppa.uz. Its public API lists
 # lots of several platforms at once: xarid.uzex.uz, xt-xarid.uz, ebirja.uz,
 # new.cooperation.uz, tender.mc.uz. The portal has no submission deadline.
-ICPPA_ENABLED = os.getenv("ICPPA_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+# V44.2: off by default. The portal answers 403 to servers outside Uzbekistan (Render),
+# so it only spammed failure alerts. Turn on with ICPPA_ENABLED=true once requests
+# go out through an Uzbek address.
+ICPPA_ENABLED = os.getenv("ICPPA_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
 ICPPA_SITE_BASE = os.getenv("ICPPA_SITE_BASE", "https://xarid.icppa.uz").rstrip("/")
 ICPPA_API_BASE = os.getenv("ICPPA_API_BASE", f"{ICPPA_SITE_BASE}/api/v1").rstrip("/")
 # V44.1: from Render the portal answered 403 to the bot's own User-Agent. Requests to the
