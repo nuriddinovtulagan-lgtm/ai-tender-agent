@@ -96,9 +96,10 @@ def test_one_decision_keeps_other_buttons():
     from trans_ocean.tender_start import TenderControl, fmt_amount, remove_lot_buttons
     base, intake, _, _ = make()
     control = TenderControl(intake, None, "-1", "-2", lambda: [], lambda: {}, lambda *a: None)
-    lots = [{"lot_id": str(500000 + i), "title": f"Лот {i}", "amount": "180000000", "currency": "So'm"}
-            for i in range(12)]
+    lots = [{"lot_id": str(500000 + i), "title": f"Лот {i}", "amount": "180000000", "currency": "So'm",
+             "customer": "Гиждувон ТЙФ ДМ"} for i in range(12)]
     text, keyboard = control.decision_text(lots, NOW)
+    assert "🏢 Гиждувон ТЙФ ДМ" in text
     assert len(keyboard) == 12 and "180 000 000" in text and "и ещё" not in text
     kept = remove_lot_buttons(keyboard, "500000")
     assert len(kept) == 11 and all("500000" not in b["callback_data"] for row in kept for b in row)
