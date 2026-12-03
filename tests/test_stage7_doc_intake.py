@@ -225,3 +225,15 @@ def test_gps_contract_lists_trucks_from_file():
     _, info = intake.file_document(msg("договор GPS", 40), text)
     assert {m["Госномер"] for m in base.records("Машины")} == {"01A123BC", "01B456CD", "10777AAA"}
     assert all(m["GPS"] == "да" for m in base.records("Машины"))
+
+
+def test_mention_several_people():
+    staff = [{"Роль": "Сотрудник по документам", "Имя": "Sevara", "Telegram": "@sev7371"},
+             {"Роль": "Диспетчер", "Имя": "Nuriddin /Sevara /отабек", "Telegram": "Nuriddin /@sev7371"},
+             {"Роль": "Бухгалтер", "Имя": "Инесса Шин", "Telegram": "@Iness_Shin/@other_acc"},
+             {"Роль": "Сотрудник по документам", "Имя": "", "Telegram": "Nuriddin"},
+             {"Роль": "Владелец", "Имя": "", "Telegram": ""}]
+    assert DocIntake.mention(staff, "Сотрудник по документам") == "@sev7371, Nuriddin"
+    assert DocIntake.mention(staff, "Диспетчер") == "Nuriddin, @sev7371"
+    assert DocIntake.mention(staff, "Бухгалтер") == "@Iness_Shin, @other_acc"
+    assert DocIntake.mention(staff, "Владелец") == "Владелец"

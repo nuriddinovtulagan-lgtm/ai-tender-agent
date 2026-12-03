@@ -637,14 +637,21 @@ class DocIntake:
 
     @staticmethod
     def mention(staff: List[Dict[str, str]], role: str) -> str:
+        """Everyone with this role: several rows per role and several people in one cell are allowed
+        ("@sev7371, @otabek" or "Nuriddin / @sev7371"). @usernames are mentioned, names without
+        a username are written as they are."""
+        people: List[str] = []
         for r in staff:
-            if (r.get("Роль") or "").strip().lower() == role.lower():
-                tg = (r.get("Telegram") or "").strip()
-                if tg:
-                    return html.escape(tg if tg.startswith("@") else f"@{tg}")
-                if r.get("Имя"):
-                    return html.escape(r["Имя"])
-        return html.escape(role)
+            if (r.get("Роль") or "").strip().lower() != role.lower():
+                continue
+            cell = (r.get("Telegram") or "").strip() or (r.get("Имя") or "").strip()
+            for part in re.split(r"[/,;]|\s+(?=@)", cell):
+                part = part.strip()
+                if part:
+                    m = re.match(r"@[A-Za-z0-9_]{4,32}", part)
+                    people.append(m.group(0) if m else part)    # a name without "@" is not pinged
+        unique = list(dict.fromkeys(people))
+        return html.escape(", ".join(unique)) if unique else html.escape(role)
 
     # ---- intake
     def file_document(self, message: Dict[str, Any], text_in_file: str) -> Tuple[str, Dict[str, Any]]:
