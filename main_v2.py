@@ -2832,7 +2832,15 @@ async def _message_text(message: Dict[str, Any]) -> Tuple[Optional[Dict[str, str
     name = f.get("name", "").lower()
     if not (name.endswith((".pdf", ".docx")) or f.get("mime") == "application/pdf"):
         return f, ""
-    content = await coordinator.telegram.download(f["file_id"])
+    if int(f.get("size") or 0) > 20 * 1024 * 1024:
+        f["too_big"] = "1"              # Telegram lets bots download files up to 20 MB only
+        return f, ""
+    try:
+        content = await coordinator.telegram.download(f["file_id"])
+    except Exception as exc:
+        logger.warning("Could not download %s: %s", f.get("name"), exc)
+        f["too_big"] = "1" if "big" in str(exc).lower() or "20" in str(exc) else ""
+        return f, ""
     return f, await asyncio.to_thread(intake_file_text, content, f.get("name", ""), f.get("mime", ""))
 
 
@@ -2902,7 +2910,8 @@ async def handle_doc_intake(message: Dict[str, Any], text: str) -> Optional[Dict
             return {"handled": True, "command": "doc_album_page"}
         if has_file and ((in_docs and not low.startswith("/")) or doc_cmd):
             f, body = await _message_text(message)
-            reply, info = await asyncio.to_thread(doc_intake.file_document, message, body)
+            reply, info = await asyncio.to_thread(doc_intake.file_document, message, body,
+                                                  bool(f and f.get("too_big")))
             await asyncio.to_thread(doc_intake.album_document, message, info["id"])
             sent = await _intake_reply(chat_id, reply, msg_id)
             if sent.get("message_id"):

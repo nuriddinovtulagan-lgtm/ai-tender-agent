@@ -237,3 +237,14 @@ def test_mention_several_people():
     assert DocIntake.mention(staff, "Диспетчер") == "Nuriddin, @sev7371"
     assert DocIntake.mention(staff, "Бухгалтер") == "@Iness_Shin, @other_acc"
     assert DocIntake.mention(staff, "Владелец") == "Владелец"
+
+
+def test_big_file_without_caption_uses_file_name():
+    base, intake, _, _ = make()
+    m = msg("", 50)
+    m["document"]["file_name"] = "опыт работы (6)_compressed (1)_compressed (1).pdf"
+    m["document"]["file_size"] = 34_800_000
+    reply, info = intake.file_document(m, "", too_big=True)
+    assert info["kind"] == "reference" and not info["errors"]
+    assert "больше 20 МБ" in reply and "по названию файла" in reply
+    assert base.find("Документы", "ID", info["id"])["Тип"] == "Опыт работы / отзывы"
