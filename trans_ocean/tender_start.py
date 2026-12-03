@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from .base import Base, now_local, stamp
-from .doc_intake import (ROLE_ACCOUNT, ROLE_DISPATCH, ROLE_DOCS, ROLE_OWNER, STAFF_SHEET, DocIntake)
+from .doc_intake import (ROLE_ACCOUNT, ROLE_DISPATCH, ROLE_DOCS, ROLE_OWNER, ROLE_PRICE, STAFF_SHEET, DocIntake)
 
 AGENT = "Координатор"
 STATUS_GO = "Готовим заявку"
@@ -50,8 +50,8 @@ STEPS: List[Step] = [
          "Документовед сверит с ТЗ; недостающее — в группу документов; архив — /arhiv"),
     Step("trucks", ROLE_DISPATCH, "Подобрать машины и перевозчиков по маршруту", 2,
          "/mashina маршрут — свободные машины; /mashiny — наш парк"),
-    Step("price", ROLE_ACCOUNT, "Рассчитать цену и подготовить ценовое предложение", 2,
-         "Экономист: /price маршрут тоннаж — себестоимость и минимальная цена"),
+    Step("price", ROLE_PRICE, "Рассчитать цену и подготовить ценовое предложение", 2,
+         "Ценовой агент пришлёт анализ рынка по лоту; пересчитать: /cena № лота, /price Откуда Куда тент"),
     Step("approve", ROLE_OWNER, "Утвердить цену и пакет заявки", 1, "Владелец"),
     Step("submit", ROLE_DOCS, "Подать заявку на UZEX", 0.25, "Подпись ЭЦП, проверка всех файлов перед подачей"),
 ]
