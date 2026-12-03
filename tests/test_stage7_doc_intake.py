@@ -156,7 +156,7 @@ def test_tender_check_tasks_and_recheck():
     base, intake, checker, _ = make()
     staff = base.records("Сотрудники")
     base.update_fields("Сотрудники", int([s for s in staff if s["Роль"] == "Бухгалтер"][0]["_row"]),
-                       {"Telegram": "buh_ali"})
+                       {"Telegram": "@buh_ali"})
     report = checker.check(TZ_TEXT, "Узбектелеком 2027", due="2026-12-20")
     assert "❌ Разрешение на тяжеловесные" in report and "@buh_ali" in report
     assert "в базе только лицензия на городские" in report
