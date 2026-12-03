@@ -90,7 +90,7 @@ except Exception:
     Credentials = None
 
 
-VERSION = "cargo_v43_2_dispatcher_safe"
+VERSION = "cargo_v44_icppa_source"
 APP_NAME = "AI Tender Agent Cargo V42"
 TZ = timezone(timedelta(hours=5))
 
@@ -128,6 +128,34 @@ UZEX_GET_TRADE_URL = os.getenv(
 ).strip()
 UZEX_TYPE_ID = int(os.getenv("UZEX_TYPE_ID", "1"))
 UZEX_SYSTEM_ID = int(os.getenv("UZEX_SYSTEM_ID", "0"))
+
+# V44: second source — the state procurement portal xarid.icppa.uz. Its public API lists
+# lots of several platforms at once: xarid.uzex.uz, xt-xarid.uz, ebirja.uz,
+# new.cooperation.uz, tender.mc.uz. The portal has no submission deadline.
+ICPPA_ENABLED = os.getenv("ICPPA_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+ICPPA_SITE_BASE = os.getenv("ICPPA_SITE_BASE", "https://xarid.icppa.uz").rstrip("/")
+ICPPA_API_BASE = os.getenv("ICPPA_API_BASE", f"{ICPPA_SITE_BASE}/api/v1").rstrip("/")
+ICPPA_SEARCH_TERMS = [
+    t.strip() for t in os.getenv(
+        "ICPPA_SEARCH_TERMS",
+        "yuklarni tashish,yuk tashish,logistika,ekspeditor,49.41.19",
+    ).split(",") if t.strip()
+]
+ICPPA_LOOKBACK_DAYS = max(1, int(os.getenv("ICPPA_LOOKBACK_DAYS", "14")))
+ICPPA_PAGE_SIZE = 100
+ICPPA_MAX_PAGES = max(1, min(10, int(os.getenv("ICPPA_MAX_PAGES", "3"))))
+# Lots of these kinds match "yuk tashish" by accident (vehicle repair, buses, waste).
+ICPPA_REJECT = [
+    "texnik xizmat", "ta'mirlash", "yo'lovchi", "chiqindi", "ekskavator",
+    "ремонт", "техническ", "пассажир", "отход",
+]
+ICPPA_PURCHASE_TYPES = {
+    "TENDER": "тендер",
+    "BEST_OFFER": "отбор лучших предложений",
+    "AUCTION": "аукцион",
+    "OTHER_COMPETITIVE_METHODS": "другие конкурентные способы",
+    "DIRECT": "прямой договор",
+}
 
 WARMUP_SECONDS = max(0, int(os.getenv("WARMUP_SECONDS", "45")))
 SCAN_ON_STARTUP = os.getenv("SCAN_ON_STARTUP", "false").lower() in {"1", "true", "yes", "on"}
@@ -508,6 +536,8 @@ def safe_number(value: Any) -> Any:
 def stable_key(item: Dict[str, Any]) -> str:
     lot_id = str(item.get("lot_id") or "").strip()
     lot_no = str(item.get("lot_no") or "").strip()
+    if item.get("source_kind") == "icppa" and lot_id:
+        return f"icppa:{lot_id}"
     if lot_id:
         return f"uzex:{lot_id}"
     if lot_no:
@@ -1328,6 +1358,171 @@ async def fetch_trade_detail(
     return list_item
 
 
+# ---------------------------------------------------------------- V44: xarid.icppa.uz
+
+def icppa_text(value: Any) -> str:
+    """Lowercase text with all Uzbek apostrophe variants as a plain ' ."""
+    text = normalize_text(value)
+    for mark in ("‘", "’", "ʻ", "ʼ", "`", "´"):
+        text = text.replace(mark, "'")
+    return text
+
+
+def icppa_is_open(row: Dict[str, Any]) -> bool:
+    """Open for bids: the announcement step is done and no contract is formed yet.
+    Lots without an announcement step (e-shop deals) are already contracts."""
+    if str(row.get("lotStatus") or "").upper() != "IN_PROCESS":
+        return False
+    steps = {s.get("order"): bool(s.get("isCompleted")) for s in row.get("lotStatuses") or []
+             if isinstance(s, dict)}
+    return steps.get(1) is True and steps.get(2) is False
+
+
+def icppa_rejected(text: str) -> Optional[str]:
+    normalized = icppa_text(text)
+    for phrase in ICPPA_REJECT:
+        if phrase in normalized:
+            return phrase
+    return None
+
+
+def parse_icppa_lot(row: Dict[str, Any], detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    lot_id = str(row.get("lotId") or "").strip()
+    names = [clean_title(n) for n in str(row.get("enktNames") or "").split("\n") if clean_title(n)]
+    codes = [clean_title(c) for c in str(row.get("enktCodes") or "").split("\n") if clean_title(c)]
+    names_ru: List[str] = []
+    address = ""
+    if detail:
+        for product in detail.get("products") or []:
+            if isinstance(product, dict) and clean_title(product.get("nameRu")):
+                names_ru.append(clean_title(product.get("nameRu")))
+        address = clean_title((detail.get("orgInfo") or {}).get("address"))
+    platform = str(row.get("platformName") or "").strip() or "xarid.icppa.uz"
+    purchase = ICPPA_PURCHASE_TYPES.get(str(row.get("purchaseType") or ""), str(row.get("purchaseType") or ""))
+    region = ", ".join(x for x in (row.get("regionName"), row.get("districtName")) if x)
+
+    amount: Any = ""
+    try:
+        # The portal keeps sums in tiyin (1/100 so'm).
+        amount = round(float(row.get("startSumma")) / 100, 2)
+        if amount == int(amount):
+            amount = int(amount)
+    except (TypeError, ValueError):
+        pass
+
+    description_parts = []
+    if names_ru:
+        description_parts.append(" / ".join(dict.fromkeys(names_ru)))
+    description_parts.append(f"Площадка: {platform}")
+    if purchase:
+        description_parts.append(f"Способ: {purchase}")
+    if region:
+        description_parts.append(f"Регион: {region}")
+    if address:
+        description_parts.append(f"Адрес заказчика: {address}")
+
+    item = {
+        "source": platform,
+        "source_kind": "icppa",
+        "lot_id": lot_id,
+        "lot_no": lot_id,
+        "title": " / ".join(dict.fromkeys(names)) or "Лот без названия",
+        "customer": clean_title(row.get("organ")),
+        "amount": amount,
+        "currency": "UZS",
+        "start_date": str(row.get("startDate") or row.get("date") or ""),
+        "end_date": "",
+        "category": ", ".join(codes),
+        "description": "; ".join(description_parts),
+        "payment": "",
+        "payment_days": "",
+        "delivery_days": "",
+        "routes": [],
+        "transport_types": infer_transport(" ".join(names + names_ru)),
+        "documents": [],
+        "url": f"{ICPPA_SITE_BASE}/lot-info/{lot_id}" if lot_id else ICPPA_SITE_BASE,
+        "region": region,
+        "raw": {"list": row, "detail": detail or {}},
+    }
+    item["stable_key"] = stable_key(item)
+    return item
+
+
+def icppa_search_body(term: str, today: datetime) -> Dict[str, Any]:
+    return {
+        "search": term,
+        "lotStatus": "IN_PROCESS",
+        "startDate": (today - timedelta(days=ICPPA_LOOKBACK_DAYS)).strftime("%Y-%m-%d"),
+        "endDate": today.strftime("%Y-%m-%d"),
+    }
+
+
+async def fetch_icppa_rows(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
+    """All IN_PROCESS lots of the last days that match any search term, without repeats."""
+    today = now_local()
+    rows: Dict[str, Dict[str, Any]] = {}
+    for term in ICPPA_SEARCH_TERMS:
+        for page in range(ICPPA_MAX_PAGES):
+            data = await http_json(
+                client, "POST", f"{ICPPA_API_BASE}/lot/searchlots",
+                params={"page": page, "size": ICPPA_PAGE_SIZE},
+                json_body=icppa_search_body(term, today),
+            )
+            content = data.get("content") if isinstance(data, dict) else None
+            if not isinstance(content, list):
+                raise RuntimeError(f"icppa: unexpected answer for {term!r}")
+            for row in content:
+                if isinstance(row, dict) and row.get("lotId"):
+                    rows.setdefault(str(row["lotId"]), row)
+            if data.get("last", True) or not content:
+                break
+    logger.info("ICPPA: %s lots for %s terms", len(rows), len(ICPPA_SEARCH_TERMS))
+    return list(rows.values())
+
+
+async def fetch_icppa_detail(client: httpx.AsyncClient, lot_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        data = await http_json(client, "GET", f"{ICPPA_API_BASE}/lot/public/{lot_id}", retries=2)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("ICPPA detail failed for %s: %s", lot_id, exc)
+        return None
+
+
+async def collect_icppa_items(client: httpx.AsyncClient) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Open logistics lots from xarid.icppa.uz, already filtered and enriched."""
+    rows = await fetch_icppa_rows(client)
+    stats = {"found": len(rows), "closed": 0, "rejected": 0, "accepted": 0}
+    candidates = []
+    for row in rows:
+        if not icppa_is_open(row):
+            stats["closed"] += 1
+            continue
+        item = parse_icppa_lot(row)
+        bad = icppa_rejected(item["title"])
+        accepted, reason = detect_logistics(item["title"], "", "")
+        if bad or not accepted:
+            stats["rejected"] += 1
+            continue
+        item["filter_reason"] = reason
+        candidates.append(item)
+
+    semaphore = asyncio.Semaphore(DETAIL_CONCURRENCY)
+
+    async def enrich(item: Dict[str, Any]) -> Dict[str, Any]:
+        async with semaphore:
+            detail = await fetch_icppa_detail(client, item["lot_id"])
+        if not detail:
+            return item
+        enriched = parse_icppa_lot(item["raw"]["list"], detail)
+        enriched["filter_reason"] = item["filter_reason"]
+        return enriched
+
+    items = list(await asyncio.gather(*(enrich(i) for i in candidates)))
+    stats["accepted"] = len(items)
+    return items, stats
+
+
 
 def column_letter(number: int) -> str:
     result = ""
@@ -1485,7 +1680,7 @@ def seen_keys_from_values(values: List[List[str]], candidates: Tuple[str, ...]) 
             value = str(row[i]).strip()
             if not value:
                 continue
-            if header == "Stable Key" and value.startswith(("uzex:", "uzex-no:", "fallback:")):
+            if header == "Stable Key" and value.startswith(("uzex:", "uzex-no:", "fallback:", "icppa:")):
                 keys.add(value)
                 if value.startswith("uzex-no:"):
                     keys.add("uzex:" + value[len("uzex-no:"):])
@@ -1590,6 +1785,9 @@ async def send_telegram(client: httpx.AsyncClient, item: Dict[str, Any]) -> bool
     def esc(value: Any) -> str:
         return html.escape(str(value or ""))
 
+    if item.get("source_kind") == "icppa":
+        return await send_icppa_telegram(client, item, score)
+
     route_block = "\n".join(f"• {esc(route)}" for route in routes[:10]) or "• нужно определить"
     docs_block = "\n".join(f"• {esc(doc.get('name'))}" for doc in docs[:10]) or "• не обнаружены"
 
@@ -1622,6 +1820,58 @@ async def send_telegram(client: httpx.AsyncClient, item: Dict[str, Any]) -> bool
     return bool(response.json().get("ok"))
 
 
+def icppa_message(item: Dict[str, Any], score: int) -> str:
+    def esc(value: Any) -> str:
+        return html.escape(str(value or ""))
+
+    raw = item.get("raw") or {}
+    row = raw.get("list") or {}
+    purchase = ICPPA_PURCHASE_TYPES.get(str(row.get("purchaseType") or ""), "")
+    names_ru = [p.get("nameRu") for p in (raw.get("detail") or {}).get("products") or []
+                if isinstance(p, dict) and p.get("nameRu")]
+    lines = [
+        "🚚 <b>Новый логистический тендер</b>",
+        f"🌐 Площадка: <b>{esc(item.get('source'))}</b>",
+        "",
+        f"<b>{esc(item.get('title'))}</b>",
+    ]
+    if names_ru:
+        lines.append(f"📝 {esc(' / '.join(dict.fromkeys(names_ru)))}")
+    lines += [
+        f"🔢 №: {esc(item.get('lot_id'))}",
+        f"🏢 Заказчик: {esc(item.get('customer') or 'не указан')}",
+        f"💰 Сумма: {esc(format_amount(item.get('amount')))} UZS",
+        f"📅 Опубликован: {esc(item.get('start_date') or 'не указано')}",
+        "⏳ Срок подачи: смотрите на площадке",
+    ]
+    if purchase:
+        lines.append(f"📋 Способ: {esc(purchase)}")
+    if item.get("region"):
+        lines.append(f"📍 Регион: {esc(item.get('region'))}")
+    lines += [
+        "",
+        f"AI Score: {score}/100",
+        f"Приоритет: {priority(score)}",
+        "",
+        f"🔗 {esc(item.get('url'))}",
+    ]
+    return "\n".join(lines)
+
+
+async def send_icppa_telegram(client: httpx.AsyncClient, item: Dict[str, Any], score: int) -> bool:
+    response = await client.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={
+            "chat_id": CHAT_ID,
+            "text": icppa_message(item, score)[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+    )
+    response.raise_for_status()
+    return bool(response.json().get("ok"))
+
+
 async def integrations_health() -> Dict[str, Any]:
     errors = []
     result = {
@@ -1629,6 +1879,7 @@ async def integrations_health() -> Dict[str, Any]:
         "google_sheets": False,
         "uzex_trade_list": False,
         "uzex_get_trade": False,
+        "icppa": None if not ICPPA_ENABLED else False,
     }
 
     timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
@@ -1653,6 +1904,20 @@ async def integrations_health() -> Dict[str, Any]:
                 result["uzex_get_trade"] = True
         except Exception as exc:
             errors.append(f"uzex:{exc}")
+
+        if ICPPA_ENABLED:
+            try:
+                data = await http_json(
+                    client, "POST", f"{ICPPA_API_BASE}/lot/searchlots",
+                    params={"page": 0, "size": 1},
+                    json_body=icppa_search_body(ICPPA_SEARCH_TERMS[0], now_local()),
+                    retries=2,
+                )
+                result["icppa"] = isinstance(data, dict) and isinstance(data.get("content"), list)
+                if not result["icppa"]:
+                    errors.append("icppa:unexpected answer")
+            except Exception as exc:
+                errors.append(f"icppa:{exc}")
 
     try:
         worksheet = await asyncio.to_thread(open_worksheet)
@@ -1766,6 +2031,20 @@ async def perform_scan(trigger: str) -> Dict[str, Any]:
                             item.get("stable_key"),
                         )
                     final_items.append(item)
+
+                # V44: xarid.icppa.uz is isolated — if it is down, UZEX still goes out.
+                if ICPPA_ENABLED:
+                    try:
+                        icppa_items, icppa_stats = await collect_icppa_items(client)
+                        result["sources"]["ICPPA"] = icppa_stats["found"]
+                        result["icppa"] = icppa_stats
+                        result["found_total"] += icppa_stats["found"]
+                        result["rejected"] += icppa_stats["rejected"]
+                        result["detail_complete"] += len(icppa_items)
+                        final_items.extend(icppa_items)
+                    except Exception as exc:
+                        result["errors"].append(f"source:icppa:{exc}")
+                        logger.exception("ICPPA source failed")
 
                 result["accepted_total"] = len(final_items)
 
@@ -2152,6 +2431,7 @@ async def health_production() -> Dict[str, Any]:
         "google_sheets": deep.get("google_sheets"),
         "uzex_trade_list": deep.get("uzex_trade_list"),
         "uzex_get_trade": deep.get("uzex_get_trade"),
+        "icppa": deep.get("icppa"),
         "errors": deep.get("errors", []),
         "time": pretty_now(),
     }
@@ -2285,6 +2565,31 @@ async def debug_uzex(limit: int = Query(10, ge=1, le=100)) -> Dict[str, Any]:
         item.pop("raw", None)
         items.append(item)
     return {"version": VERSION, "count": len(items), "items": items}
+
+
+@app.get("/debug/icppa")
+async def debug_icppa(only_accepted: bool = Query(True), limit: int = Query(30, ge=1, le=200)) -> Dict[str, Any]:
+    """V44: what xarid.icppa.uz gives right now. Sends and saves nothing."""
+    timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        if only_accepted:
+            items, stats = await collect_icppa_items(client)
+        else:
+            rows = await fetch_icppa_rows(client)
+            stats = {"found": len(rows)}
+            items = []
+            for row in rows:
+                item = parse_icppa_lot(row)
+                item["open"] = icppa_is_open(row)
+                item["rejected_by"] = icppa_rejected(item["title"])
+                item["accepted"], item["filter_reason"] = detect_logistics(item["title"], "", "")
+                items.append(item)
+    out = []
+    for item in items[:limit]:
+        item = dict(item)
+        item.pop("raw", None)
+        out.append(item)
+    return {"version": VERSION, "terms": ICPPA_SEARCH_TERMS, "stats": stats, "count": len(out), "items": out}
 
 
 @app.get("/debug/lot/{lot_id}")
