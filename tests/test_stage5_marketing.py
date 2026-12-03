@@ -54,7 +54,10 @@ def test_parse_and_score():
     assert [l.link for l in leads] == ["https://www.spot.uz/ru/2026/10/26/acwa-wind/"]   # known + old + weak skipped
 
 
-def test_collect_digest_and_buttons():
+def test_collect_digest_and_buttons(monkeypatch):
+    # The feed is dated October 2026 and leads older than 5 days are skipped: freeze the clock.
+    import trans_ocean.marketing as marketing_module
+    monkeypatch.setattr(marketing_module, "now_local", lambda: NOW)
     base = Base(FakeSpreadsheet([]))
     base.ensure_sheets()
     tg = FakeTelegram()
