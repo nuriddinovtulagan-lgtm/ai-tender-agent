@@ -90,7 +90,7 @@ except Exception:
     Credentials = None
 
 
-VERSION = "cargo_v44_icppa_source"
+VERSION = "cargo_v44_1_icppa_headers"
 APP_NAME = "AI Tender Agent Cargo V42"
 TZ = timezone(timedelta(hours=5))
 
@@ -135,6 +135,18 @@ UZEX_SYSTEM_ID = int(os.getenv("UZEX_SYSTEM_ID", "0"))
 ICPPA_ENABLED = os.getenv("ICPPA_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 ICPPA_SITE_BASE = os.getenv("ICPPA_SITE_BASE", "https://xarid.icppa.uz").rstrip("/")
 ICPPA_API_BASE = os.getenv("ICPPA_API_BASE", f"{ICPPA_SITE_BASE}/api/v1").rstrip("/")
+# V44.1: from Render the portal answered 403 to the bot's own User-Agent. Requests to the
+# portal now look like those of its own web page in Chrome.
+ICPPA_HEADERS = {
+    "User-Agent": os.getenv(
+        "ICPPA_USER_AGENT",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    ),
+    "Origin": ICPPA_SITE_BASE,
+    "Referer": f"{ICPPA_SITE_BASE}/",
+    "Accept-Language": "uz,ru;q=0.9,en;q=0.8",
+}
 ICPPA_SEARCH_TERMS = [
     t.strip() for t in os.getenv(
         "ICPPA_SEARCH_TERMS",
@@ -1217,6 +1229,7 @@ async def http_json(
     params: Optional[Dict[str, Any]] = None,
     json_body: Optional[Dict[str, Any]] = None,
     retries: int = 3,
+    headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     last_error: Optional[Exception] = None
     for attempt in range(1, retries + 1):
@@ -1230,6 +1243,7 @@ async def http_json(
                     "Accept": "application/json, text/plain, */*",
                     "Content-Type": "application/json",
                     "User-Agent": "Mozilla/5.0 CargoV32/1.0",
+                    **(headers or {}),
                 },
             )
             response.raise_for_status()
@@ -1467,6 +1481,7 @@ async def fetch_icppa_rows(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
                 client, "POST", f"{ICPPA_API_BASE}/lot/searchlots",
                 params={"page": page, "size": ICPPA_PAGE_SIZE},
                 json_body=icppa_search_body(term, today),
+                headers=ICPPA_HEADERS,
             )
             content = data.get("content") if isinstance(data, dict) else None
             if not isinstance(content, list):
@@ -1482,7 +1497,8 @@ async def fetch_icppa_rows(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
 
 async def fetch_icppa_detail(client: httpx.AsyncClient, lot_id: str) -> Optional[Dict[str, Any]]:
     try:
-        data = await http_json(client, "GET", f"{ICPPA_API_BASE}/lot/public/{lot_id}", retries=2)
+        data = await http_json(client, "GET", f"{ICPPA_API_BASE}/lot/public/{lot_id}",
+                               retries=2, headers=ICPPA_HEADERS)
         return data if isinstance(data, dict) else None
     except Exception as exc:
         logger.warning("ICPPA detail failed for %s: %s", lot_id, exc)
@@ -1912,6 +1928,7 @@ async def integrations_health() -> Dict[str, Any]:
                     params={"page": 0, "size": 1},
                     json_body=icppa_search_body(ICPPA_SEARCH_TERMS[0], now_local()),
                     retries=2,
+                    headers=ICPPA_HEADERS,
                 )
                 result["icppa"] = isinstance(data, dict) and isinstance(data.get("content"), list)
                 if not result["icppa"]:
