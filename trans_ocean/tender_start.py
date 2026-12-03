@@ -283,6 +283,7 @@ class TenderControl:
             dl = lot.get("deadline")
             left = f" · осталось {(dl.date() - now.date()).days} дн." if dl else ""
             lines.append(f"{n}. <b>{e(str(lot.get('title') or ''))[:110]}</b>")
+            lines.append(f"    🏢 {e(str(lot.get('customer') or 'заказчик не указан'))[:90]}")
             lines.append(f"    💰 {e(fmt_amount(lot.get('amount')))} {e(str(lot.get('currency') or ''))}"
                          f"{(' · до ' + dl.strftime('%d.%m %H:%M')) if dl else ''}{left}")
             if lot.get("lot_id"):
