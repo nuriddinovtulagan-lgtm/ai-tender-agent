@@ -104,7 +104,8 @@ KINDS: List[Kind] = [
     Kind("certificate", "Свидетельство о госрегистрации", ("свидетельств", "guvohnoma", "гувоҳнома"), ROLE_DOCS),
     Kind("charter", "Устав", ("устав", "ustav", "nizom"), ROLE_DOCS),
     Kind("eds", "ЭЦП директора", ("эцп", "eri kalit", "электронн"), ROLE_DOCS, needs_expiry=True),
-    Kind("reference", "Отзыв / рекомендательное письмо", ("отзыв", "рекоменд", "референс", "tavsiya"), ROLE_DOCS),
+    Kind("reference", "Опыт работы / отзывы", ("отзыв", "рекоменд", "референс", "tavsiya", "опыт работ",
+                                               "tajriba", "портфолио"), ROLE_DOCS),
     Kind("contract", "Договор", ("договор", "shartnoma", "контракт"), ROLE_DOCS),
 ]
 KIND_BY_CODE = {k.code: k for k in KINDS}
@@ -654,12 +655,18 @@ class DocIntake:
         return html.escape(", ".join(unique)) if unique else html.escape(role)
 
     # ---- intake
-    def file_document(self, message: Dict[str, Any], text_in_file: str) -> Tuple[str, Dict[str, Any]]:
+    def file_document(self, message: Dict[str, Any], text_in_file: str,
+                      too_big: bool = False) -> Tuple[str, Dict[str, Any]]:
         """Parse, check and write one document. Returns (reply HTML, info)."""
         base = self._base()
         caption = (message.get("caption") or message.get("text") or "").strip()
         f = message_file(message)
-        p = parse_caption(caption, text_in_file)
+        hint = caption
+        if not caption and f and f.get("name") not in ("photo.jpg", "document", ""):
+            # No caption: the file name often says what it is ("опыт работы.pdf", "OSGO 01A123BC.pdf").
+            hint = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", f["name"]).replace("_", " ")
+            hint = re.sub(r"\b(compressed|copy|копия)\b|\(\d+\)", " ", hint, flags=re.I).strip()
+        p = parse_caption(hint, text_in_file)
         readable = bool(text_in_file.strip())
         errors, warnings = check_parsed(p, has_file=bool(f), readable=readable, warn_days=self.warn_days)
         if p.kind.code == "form":
@@ -669,6 +676,11 @@ class DocIntake:
                 ferr = ["бланк пришёл фото/сканом — бот не может его проверить; пришлите Word или PDF с текстом"]
             errors += ferr
             warnings += fwarn
+        if too_big:
+            warnings.append("файл больше 20 МБ — бот не может его открыть и не положит в /arhiv; "
+                            "лучше сжать (например, ilovepdf.com) и прислать ещё раз")
+        if not caption and p.kind.code != "other":
+            warnings.append(f"подписи нет — тип понял по названию файла: «{html.escape(hint)}»")
         rows = base.records(DOC_SHEET)
         if f and f.get("unique") and any(f["unique"] in (r.get("Файл TG") or "") for r in rows):
             warnings.append("этот файл уже присылали — записал ещё раз")
@@ -678,7 +690,7 @@ class DocIntake:
             "ID": doc_id, "Документ": doc_title(p), "Тип": p.kind.title, "Номер": p.number,
             "Дата выдачи": fmt_date(p.issue), "Действует до": fmt_date(p.expiry),
             "Ссылка на файл": message_link(chat_id, message.get("message_id", "")),
-            "Ответственный": p.kind.role, "Заметки": caption[:300],
+            "Ответственный": p.kind.role, "Заметки": (caption or hint)[:300],
             "Статус проверки": STATUS_ERR if errors else STATUS_OK,
             "Ошибки": "; ".join(errors)[:500], "Прислал": sender_name(message), "Получено": stamp(),
             "Файл TG": f"{f['file_id']}|{f['unique']}|{f['name']}" if f else "",
